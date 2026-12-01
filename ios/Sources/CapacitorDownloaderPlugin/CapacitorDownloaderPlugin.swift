@@ -637,15 +637,15 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// The continued processing task to run the download in: `title` and `description` with `iosContinuedProcessing`,
-    /// or the deprecated `iosContinuedProcessingTitle` and `iosContinuedProcessingSubtitle` of 8.8.0.
+    /// The continued processing task to run the download in: `title` and `description` with `iosContinuedProcessing`.
     private func parseContinuedProcessingRequest(_ call: CAPPluginCall) -> DownloadContinuedProcessingCoordinator.Request? {
-        let useShared = call.getBool("iosContinuedProcessing") == true
-        let title = Self.nonEmpty(useShared ? call.getString("title") : call.getString("iosContinuedProcessingTitle"))
-        guard let title else {
+        guard call.getBool("iosContinuedProcessing") == true else {
             return nil
         }
-        let subtitle = Self.nonEmpty(useShared ? call.getString("description") : call.getString("iosContinuedProcessingSubtitle"))
+        guard let title = Self.nonEmpty(call.getString("title")) else {
+            return nil
+        }
+        let subtitle = Self.nonEmpty(call.getString("description"))
         return DownloadContinuedProcessingCoordinator.Request(title: title, subtitle: subtitle)
     }
 

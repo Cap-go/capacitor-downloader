@@ -7,11 +7,10 @@ android {
   }
 }
 
-apply from: "../capacitor-cordova-android-plugins/cordova.variables.gradle"
 dependencies {
-    implementation project(':capgo-capacitor-downloader')
-    implementation project(':capgo-capacitor-updater')
+    implementation project(':capacitor-filesystem')
     implementation project(':capacitor-splash-screen')
+    implementation project(':capgo-capacitor-downloader')
 
 }
 

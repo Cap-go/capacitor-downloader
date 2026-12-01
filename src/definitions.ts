@@ -1,14 +1,6 @@
 import type { PluginListenerHandle } from '@capacitor/core';
 
 /**
- * Legacy batch file limit constant.
- *
- * @deprecated No longer enforced. Kept for compatibility within the Capacitor 8 line and removed in the next major.
- * Non-empty native batches no longer have a fixed maximum file count; native layers schedule transfers instead.
- */
-export const DOWNLOAD_BATCH_MAX_FILES = 32;
-
-/**
  * Represents the current state and progress of a download task.
  */
 export interface DownloadTask {
@@ -196,20 +188,6 @@ export interface DownloadOptions {
    * @since 8.12.0
    */
   iosContinuedProcessing?: boolean;
-  /**
-   * Title of the iOS continued processing task.
-   *
-   * @deprecated Use `title` with `iosContinuedProcessing: true`.
-   * @since 8.8.0
-   */
-  iosContinuedProcessingTitle?: string;
-  /**
-   * Subtitle of the iOS continued processing task.
-   *
-   * @deprecated Use `description` with `iosContinuedProcessing: true`.
-   * @since 8.8.0
-   */
-  iosContinuedProcessingSubtitle?: string;
   /**
    * Number of times to retry the file after a connection failure (OkHttp on Android and iOS URLSession).
    *

@@ -77,6 +77,7 @@ public class OkHttpDownloadExecutor {
     private final Object wifiNetworkCallbackLock = new Object();
     private volatile boolean shutdown;
     private volatile boolean wifiNetworkCallbackRegistered;
+    private volatile boolean wifiNetworkCallbackRegistrationFailed;
     private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
@@ -475,15 +476,25 @@ public class OkHttpDownloadExecutor {
 
     private void ensureWifiNetworkCallback() {
         synchronized (wifiNetworkCallbackLock) {
-            if (shutdown || wifiNetworkCallbackRegistered || connectivityManager == null || !wifiNetworkCallbacksSupported()) {
+            if (
+                shutdown ||
+                wifiNetworkCallbackRegistered ||
+                wifiNetworkCallbackRegistrationFailed ||
+                connectivityManager == null ||
+                !wifiNetworkCallbacksSupported()
+            ) {
                 return;
             }
-            NetworkRequest request = new NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build();
-            connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
-            wifiNetworkCallbackRegistered = true;
+            try {
+                NetworkRequest request = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+                connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
+                wifiNetworkCallbackRegistered = true;
+            } catch (RuntimeException registrationFailure) {
+                wifiNetworkCallbackRegistrationFailed = true;
+            }
         }
     }
 
@@ -636,8 +647,12 @@ public class OkHttpDownloadExecutor {
         if (!"wifi-only".equals(network)) {
             return true;
         }
-        Network wifi = resolveWifiNetworkForTransfer(network);
-        return wifi != null && isWifiNetworkUsable(wifi);
+        try {
+            Network wifi = resolveWifiNetworkForTransfer(network);
+            return wifi != null && isWifiNetworkUsable(wifi);
+        } catch (RuntimeException discoveryFailure) {
+            return false;
+        }
     }
 
     private boolean isWifiNetworkUsable(Network network) {

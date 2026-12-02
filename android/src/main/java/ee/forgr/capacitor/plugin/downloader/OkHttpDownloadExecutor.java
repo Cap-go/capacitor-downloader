@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import com.getcapacitor.JSObject;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -11,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -56,9 +58,24 @@ public class OkHttpDownloadExecutor {
     private final Map<String, ActiveDownload> activeDownloads = new ConcurrentHashMap<>();
     private final Semaphore transferSlots = new Semaphore(MAX_CONCURRENT_TRANSFERS, true);
     private final Context context;
+    private final ConnectivityManager connectivityManager;
+    private final Set<Network> trackedWifiNetworks = ConcurrentHashMap.newKeySet();
+    private final ConnectivityManager.NetworkCallback wifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network network) {
+            trackedWifiNetworks.add(network);
+        }
+
+        @Override
+        public void onLost(Network network) {
+            trackedWifiNetworks.remove(network);
+        }
+    };
+    private volatile boolean wifiNetworkCallbackRegistered;
 
     public OkHttpDownloadExecutor(Context context) {
         this.context = context.getApplicationContext();
+        this.connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         this.defaultClient = new OkHttpClient.Builder().followRedirects(true).followSslRedirects(false).build();
     }
 
@@ -422,7 +439,7 @@ public class OkHttpDownloadExecutor {
         if (wifiNetwork == null) {
             throw new IllegalStateException("Wi-Fi required for this download");
         }
-        return defaultClient.newBuilder().socketFactory(wifiNetwork.getSocketFactory()).build();
+        return defaultClient.newBuilder().socketFactory(new NetworkBoundSocketFactory(wifiNetwork)).build();
     }
 
     Network resolveWifiNetworkForTransfer(String network) {
@@ -432,14 +449,29 @@ public class OkHttpDownloadExecutor {
         return findWifiNetwork();
     }
 
+    private void ensureWifiNetworkCallback() {
+        if (wifiNetworkCallbackRegistered || connectivityManager == null) {
+            return;
+        }
+        NetworkRequest request = new NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build();
+        connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
+        wifiNetworkCallbackRegistered = true;
+    }
+
     private Network findWifiNetwork() {
-        ConnectivityManager connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (connectivityManager == null) {
             return null;
         }
-        for (Network network : connectivityManager.getAllNetworks()) {
-            NetworkCapabilities capabilities = connectivityManager.getNetworkCapabilities(network);
-            if (capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+        Network active = connectivityManager.getActiveNetwork();
+        if (active != null && isWifiNetworkUsable(active)) {
+            return active;
+        }
+        ensureWifiNetworkCallback();
+        for (Network network : trackedWifiNetworks) {
+            if (network != null && isWifiNetworkUsable(network)) {
                 return network;
             }
         }
@@ -541,7 +573,6 @@ public class OkHttpDownloadExecutor {
     }
 
     private boolean isWifiNetworkUsable(Network network) {
-        ConnectivityManager connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (connectivityManager == null || network == null) {
             return false;
         }

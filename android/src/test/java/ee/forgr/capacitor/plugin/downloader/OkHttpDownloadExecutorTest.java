@@ -21,6 +21,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -31,7 +32,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
-import javax.net.SocketFactory;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -46,6 +46,7 @@ import okhttp3.tls.HeldCertificate;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 public class OkHttpDownloadExecutorTest {
@@ -319,11 +320,13 @@ public class OkHttpDownloadExecutorTest {
         NetworkCapabilities capabilities = Mockito.mock(NetworkCapabilities.class);
         when(context.getApplicationContext()).thenReturn(context);
         when(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
-        when(connectivityManager.getAllNetworks()).thenReturn(new Network[] { wifi });
+        when(connectivityManager.getActiveNetwork()).thenReturn(wifi);
         when(connectivityManager.getNetworkCapabilities(wifi)).thenReturn(capabilities);
         when(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
         when(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
-        when(wifi.getSocketFactory()).thenReturn(SocketFactory.getDefault());
+        Mockito.doAnswer((invocation) -> null)
+            .when(wifi)
+            .bindSocket(ArgumentMatchers.any(Socket.class));
 
         OkHttpDownloadExecutor wifiExecutor = new OkHttpDownloadExecutor(context);
         File destination = new File(tempDir, "wifi.bin");
@@ -349,7 +352,7 @@ public class OkHttpDownloadExecutorTest {
 
         assertTrue(finished.await(5, TimeUnit.SECONDS));
         assertTrue(success.get());
-        verify(connectivityManager, times(1)).getAllNetworks();
+        verify(connectivityManager, times(1)).getActiveNetwork();
     }
 
     @Test(timeout = 10_000)

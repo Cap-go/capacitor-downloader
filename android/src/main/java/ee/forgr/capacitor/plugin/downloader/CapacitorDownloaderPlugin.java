@@ -2054,6 +2054,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
             okHttpTransferExecutor.shutdown();
             okHttpTransferExecutor = null;
         }
+        if (okHttpDownloadExecutor != null) {
+            okHttpDownloadExecutor.shutdown();
+        }
         if (okHttpProgressNotifier != null) {
             okHttpProgressNotifier.shutdown();
         }

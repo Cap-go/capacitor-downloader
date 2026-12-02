@@ -5,6 +5,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.os.SystemClock;
 import com.getcapacitor.JSObject;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -26,6 +27,8 @@ public class OkHttpDownloadExecutor {
 
     public static final long TRACKED_DOWNLOAD_ID = -2L;
     private static final int MAX_CONCURRENT_TRANSFERS = 4;
+    private static final long WIFI_DISCOVERY_WAIT_MS = 1_500L;
+    private static final long WIFI_DISCOVERY_POLL_MS = 50L;
 
     public enum State {
         PENDING,
@@ -72,6 +75,7 @@ public class OkHttpDownloadExecutor {
         }
     };
     private volatile boolean wifiNetworkCallbackRegistered;
+    private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
         this.context = context.getApplicationContext();
@@ -449,8 +453,26 @@ public class OkHttpDownloadExecutor {
         return findWifiNetwork();
     }
 
+    private boolean wifiNetworkCallbacksSupported() {
+        if (wifiNetworkCallbackSupported != null) {
+            return wifiNetworkCallbackSupported;
+        }
+        boolean supported;
+        try {
+            new NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build();
+            supported = true;
+        } catch (Throwable ignored) {
+            supported = false;
+        }
+        wifiNetworkCallbackSupported = supported;
+        return supported;
+    }
+
     private void ensureWifiNetworkCallback() {
-        if (wifiNetworkCallbackRegistered || connectivityManager == null) {
+        if (wifiNetworkCallbackRegistered || connectivityManager == null || !wifiNetworkCallbacksSupported()) {
             return;
         }
         NetworkRequest request = new NetworkRequest.Builder()
@@ -470,12 +492,49 @@ public class OkHttpDownloadExecutor {
             return active;
         }
         ensureWifiNetworkCallback();
+        if (!wifiNetworkCallbackRegistered) {
+            return null;
+        }
+        Network tracked = firstUsableTrackedWifiNetwork();
+        if (tracked != null) {
+            return tracked;
+        }
+        long deadline = SystemClock.uptimeMillis() + WIFI_DISCOVERY_WAIT_MS;
+        while (SystemClock.uptimeMillis() < deadline) {
+            tracked = firstUsableTrackedWifiNetwork();
+            if (tracked != null) {
+                return tracked;
+            }
+            try {
+                Thread.sleep(WIFI_DISCOVERY_POLL_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private Network firstUsableTrackedWifiNetwork() {
         for (Network network : trackedWifiNetworks) {
             if (network != null && isWifiNetworkUsable(network)) {
                 return network;
             }
         }
         return null;
+    }
+
+    public void shutdown() {
+        if (!wifiNetworkCallbackRegistered || connectivityManager == null) {
+            return;
+        }
+        try {
+            connectivityManager.unregisterNetworkCallback(wifiNetworkCallback);
+        } catch (RuntimeException ignored) {
+            // Already unregistered or process is tearing down.
+        }
+        wifiNetworkCallbackRegistered = false;
+        trackedWifiNetworks.clear();
     }
 
     public boolean cancelUnlessCommitted(String id, File destinationFile) {

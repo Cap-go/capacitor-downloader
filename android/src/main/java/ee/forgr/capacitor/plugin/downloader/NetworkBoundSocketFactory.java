@@ -14,25 +14,35 @@ final class NetworkBoundSocketFactory extends SocketFactory {
         this.network = network;
     }
 
+    private Socket bindSocket(Socket socket) throws IOException {
+        try {
+            network.bindSocket(socket);
+            return socket;
+        } catch (IOException | RuntimeException error) {
+            try {
+                socket.close();
+            } catch (IOException closeError) {
+                error.addSuppressed(closeError);
+            }
+            throw error;
+        }
+    }
+
     @Override
     public Socket createSocket() throws IOException {
-        Socket socket = new Socket();
-        network.bindSocket(socket);
-        return socket;
+        return bindSocket(new Socket());
     }
 
     @Override
     public Socket createSocket(String host, int port) throws IOException {
-        Socket socket = new Socket();
-        network.bindSocket(socket);
+        Socket socket = bindSocket(new Socket());
         socket.connect(new java.net.InetSocketAddress(host, port));
         return socket;
     }
 
     @Override
     public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
-        Socket socket = new Socket();
-        network.bindSocket(socket);
+        Socket socket = bindSocket(new Socket());
         socket.bind(new java.net.InetSocketAddress(localHost, localPort));
         socket.connect(new java.net.InetSocketAddress(host, port));
         return socket;
@@ -40,16 +50,14 @@ final class NetworkBoundSocketFactory extends SocketFactory {
 
     @Override
     public Socket createSocket(InetAddress host, int port) throws IOException {
-        Socket socket = new Socket();
-        network.bindSocket(socket);
+        Socket socket = bindSocket(new Socket());
         socket.connect(new java.net.InetSocketAddress(host, port));
         return socket;
     }
 
     @Override
     public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
-        Socket socket = new Socket();
-        network.bindSocket(socket);
+        Socket socket = bindSocket(new Socket());
         socket.bind(new java.net.InetSocketAddress(localAddress, localPort));
         socket.connect(new java.net.InetSocketAddress(address, port));
         return socket;

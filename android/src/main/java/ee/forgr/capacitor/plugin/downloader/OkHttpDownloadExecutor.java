@@ -29,6 +29,7 @@ public class OkHttpDownloadExecutor {
     private static final int MAX_CONCURRENT_TRANSFERS = 4;
     private static final long WIFI_DISCOVERY_WAIT_MS = 1_500L;
     private static final long WIFI_DISCOVERY_POLL_MS = 50L;
+    private static final long WIFI_CALLBACK_REGISTER_BACKOFF_MS = 5_000L;
 
     public enum State {
         PENDING,
@@ -77,7 +78,7 @@ public class OkHttpDownloadExecutor {
     private final Object wifiNetworkCallbackLock = new Object();
     private volatile boolean shutdown;
     private volatile boolean wifiNetworkCallbackRegistered;
-    private volatile boolean wifiNetworkCallbackRegistrationFailed;
+    private long wifiNetworkCallbackRegisterBackoffUntilMs;
     private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
@@ -476,13 +477,11 @@ public class OkHttpDownloadExecutor {
 
     private void ensureWifiNetworkCallback() {
         synchronized (wifiNetworkCallbackLock) {
-            if (
-                shutdown ||
-                wifiNetworkCallbackRegistered ||
-                wifiNetworkCallbackRegistrationFailed ||
-                connectivityManager == null ||
-                !wifiNetworkCallbacksSupported()
-            ) {
+            if (shutdown || wifiNetworkCallbackRegistered || connectivityManager == null || !wifiNetworkCallbacksSupported()) {
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (now < wifiNetworkCallbackRegisterBackoffUntilMs) {
                 return;
             }
             try {
@@ -492,8 +491,9 @@ public class OkHttpDownloadExecutor {
                     .build();
                 connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
                 wifiNetworkCallbackRegistered = true;
+                wifiNetworkCallbackRegisterBackoffUntilMs = 0L;
             } catch (RuntimeException registrationFailure) {
-                wifiNetworkCallbackRegistrationFailed = true;
+                wifiNetworkCallbackRegisterBackoffUntilMs = now + WIFI_CALLBACK_REGISTER_BACKOFF_MS;
             }
         }
     }

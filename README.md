@@ -336,8 +336,6 @@ npm install @capgo/capacitor-downloader
 npx cap sync
 ```
 
-## API
-
 <!-- capgo-related-plugins:start -->
 ## Related Capgo Plugins
 
@@ -348,6 +346,8 @@ npx cap sync
 - [`@capgo/capacitor-asset-cache`](https://github.com/Cap-go/capacitor-asset-cache) ([docs](https://capgo.app/docs/plugins/asset-cache/)) — Use `capacitor-downloader` for manual file downloads, or `capacitor-asset-cache` for automatic persistent caching & DOM binding of CDN images/videos.
 
 <!-- capgo-related-plugins:end -->
+
+## API
 
 <docgen-index>
 

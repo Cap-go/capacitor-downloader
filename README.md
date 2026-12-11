@@ -338,6 +338,17 @@ npx cap sync
 
 ## API
 
+<!-- capgo-related-plugins:start -->
+## Related Capgo Plugins
+
+### Related & complementary Capgo plugins
+
+- [`@capgo/capacitor-file`](https://github.com/Cap-go/capacitor-file) ([docs](https://capgo.app/docs/plugins/file/)) — Foreground & background resumable file downloads (`download`, `pause`, `resume`, `stop`, progress events). Dedicated background download manager complementing local file I/O in `capacitor-file`.
+- [`@capgo/capacitor-uploader`](https://github.com/Cap-go/capacitor-uploader) ([docs](https://capgo.app/docs/plugins/uploader/)) — Native background downloads (`capacitor-downloader`) and background/multipart uploads (`capacitor-uploader`).
+- [`@capgo/capacitor-asset-cache`](https://github.com/Cap-go/capacitor-asset-cache) ([docs](https://capgo.app/docs/plugins/asset-cache/)) — Use `capacitor-downloader` for manual file downloads, or `capacitor-asset-cache` for automatic persistent caching & DOM binding of CDN images/videos.
+
+<!-- capgo-related-plugins:end -->
+
 <docgen-index>
 
 * [`download(...)`](#download)

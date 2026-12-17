@@ -1,6 +1,10 @@
-# @capgo/capacitor-downloader
+# Capacitor Downloader Plugin: Background File Downloads for iOS and Android
+
+<a id="capgocapacitor-downloader"></a>
 
 Download large files in the background or foreground from your Capacitor app, with pause, resume and progress events. Downloads keep going when users leave the screen.
+
+`@capgo/capacitor-downloader` is a Capacitor plugin for iOS and Android, usable in Ionic and plain Capacitor apps. It downloads files with a background `URLSession` on iOS by default (an `iosContinuedProcessing` download that allows cellular uses a foreground session instead) and with `DownloadManager` (or the opt-in OkHttp engine) on Android. Pause and resume work on iOS. On Android, `stop()` cancels a download. Not available on web.
 
 <a href="https://capgo.app/?ref=plugin_downloader"><img src="https://capgo.app/readme-banner.svg?repo=Cap-go/capacitor-downloader" alt="Capgo - Build Capacitor apps with AI, ship updates instantly" /></a>
 
@@ -158,7 +162,7 @@ Website docs: [Connection failure retries](https://capgo.app/docs/plugins/downlo
 ## Key features
 
 - **Downloads**: `download()` starts a task with optional HTTP headers and a `wifi-only` or cellular network rule.
-- **Control**: `pause()`, `resume()` and `stop()` for each download ID.
+- **Control**: `pause()` and `resume()` (iOS only) and `stop()` for each download ID.
 - **Progress events**: `downloadProgress`, `downloadCompleted` and `downloadFailed` listeners.
 - **Status and files**: `checkStatus()` for a task and `getFileInfo()` for a downloaded file.
 - **Platforms**: iOS and Android. iOS uses a background `URLSession`. Android uses `DownloadManager` by default (same as earlier releases). **OkHttp** is opt in via `androidHttpEngine` for app-private destinations. Not available on web.
@@ -285,9 +289,11 @@ Perfect for downloading large media files, offline content, app updates, and any
 
 ## Documentation
 
-The most complete doc is available here: https://capgo.app/docs/plugins/downloader/
+Read the full [Capacitor Downloader plugin documentation](https://capgo.app/docs/plugins/downloader/) on the Capgo docs, or start with the [Capacitor Downloader getting started guide](https://capgo.app/docs/plugins/downloader/getting-started/).
 
-## Compatibility
+<a id="compatibility"></a>
+
+## Capacitor version compatibility
 
 | Plugin version | Capacitor compatibility | Maintained |
 | -------------- | ----------------------- | ---------- |
@@ -299,23 +305,11 @@ The most complete doc is available here: https://capgo.app/docs/plugins/download
 
 > **Note:** The major version of this plugin follows the major version of Capacitor. Use the version that matches your Capacitor installation (e.g., plugin v9 for Capacitor 9). Only the latest major version is actively maintained.
 
-## Migrating from v8 to v9
+Upgrading an existing app from v8? Read [Migrating from v8 to v9](#migrating-from-v8-to-v9) before you run the install command, because v9 needs Capacitor 9 installed in the same step.
 
-v9 of `@capgo/capacitor-downloader` targets Capacitor 9. Update Capacitor and this plugin together, then sync the native projects:
+<a id="install"></a>
 
-```bash
-npm install @capacitor/core@^9.0.0 @capacitor/cli@^9.0.0 @capacitor/ios@^9.0.0 @capacitor/android@^9.0.0 @capgo/capacitor-downloader@^9.0.0
-npx cap sync
-```
-
-Capacitor 9 needs Node.js 24+, iOS 16+ (Xcode 27) and Android minSdk 26 / compileSdk 37. Follow the official [Capacitor 9 update guide](https://capacitorjs.com/docs/updating/9-0) for the app side changes.
-
-APIs that were deprecated in v8 are removed in v9:
-
-- `DOWNLOAD_BATCH_MAX_FILES` constant (it was not enforced).
-- `iosContinuedProcessingTitle` and `iosContinuedProcessingSubtitle`: use `title` and `description` with `iosContinuedProcessing: true`.
-
-## Install
+## Install the Capacitor Downloader plugin
 
 You can use our AI-Assisted Setup to install the plugin. Add the Capgo skills to your AI tool using the following command:
 
@@ -336,6 +330,22 @@ npm install @capgo/capacitor-downloader
 npx cap sync
 ```
 
+## Migrating from v8 to v9
+
+v9 of `@capgo/capacitor-downloader` targets Capacitor 9. Update Capacitor and this plugin together, then sync the native projects:
+
+```bash
+npm install @capacitor/core@^9.0.0 @capacitor/cli@^9.0.0 @capacitor/ios@^9.0.0 @capacitor/android@^9.0.0 @capgo/capacitor-downloader@^9.0.0
+npx cap sync
+```
+
+Capacitor 9 needs Node.js 24+, iOS 16+ (Xcode 27) and Android minSdk 26 / compileSdk 37. Follow the official [Capacitor 9 update guide](https://capacitorjs.com/docs/updating/9-0) for the app side changes.
+
+APIs that were deprecated in v8 are removed in v9:
+
+- `DOWNLOAD_BATCH_MAX_FILES` constant (it was not enforced).
+- `iosContinuedProcessingTitle` and `iosContinuedProcessingSubtitle`: use `title` and `description` with `iosContinuedProcessing: true`.
+
 <!-- capgo-related-plugins:start -->
 ## Related Capgo Plugins
 
@@ -347,7 +357,9 @@ npx cap sync
 
 <!-- capgo-related-plugins:end -->
 
-## API
+<a id="api"></a>
+
+## Capacitor Downloader plugin API
 
 <docgen-index>
 

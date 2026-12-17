@@ -4,7 +4,7 @@
 
 Download large files in the background or foreground from your Capacitor app, with pause, resume and progress events. Downloads keep going when users leave the screen.
 
-`@capgo/capacitor-downloader` is a Capacitor plugin for iOS and Android, usable in Ionic and plain Capacitor apps. It downloads files with a background `URLSession` on iOS and with `DownloadManager` (or the opt-in OkHttp engine) on Android. Pause and resume work on iOS. On Android, `stop()` cancels a download. Not available on web.
+`@capgo/capacitor-downloader` is a Capacitor plugin for iOS and Android, usable in Ionic and plain Capacitor apps. It downloads files with a background `URLSession` on iOS by default (an `iosContinuedProcessing` download that allows cellular uses a foreground session instead) and with `DownloadManager` (or the opt-in OkHttp engine) on Android. Pause and resume work on iOS. On Android, `stop()` cancels a download. Not available on web.
 
 <a href="https://capgo.app/?ref=plugin_downloader"><img src="https://capgo.app/readme-banner.svg?repo=Cap-go/capacitor-downloader" alt="Capgo - Build Capacitor apps with AI, ship updates instantly" /></a>
 

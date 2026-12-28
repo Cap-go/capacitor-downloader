@@ -207,7 +207,8 @@ export interface DownloadOptions {
    * Maximum total time in milliseconds per file across attempts to wait for an allowed network (any internet connection
    * for default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) when `retries` is greater than `0` on Android
    * OkHttp downloads. For default/`'cellular'`, waiting starts after a connection failure when no internet network is
-   * available, keeping local/loopback servers reachable offline.
+   * available, keeping local/loopback servers reachable offline. To retry connection errors against a purely
+   * local/offline server without waiting for external internet, set `networkWaitTimeoutMs: 0`.
    *
    * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
    * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
@@ -373,7 +374,8 @@ export interface DownloadBatchOptions {
    * Maximum total time in milliseconds per file across attempts to wait for an allowed network (any internet connection
    * for default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) when `retries` is greater than `0` on Android
    * OkHttp batch downloads. For default/`'cellular'`, waiting starts after a connection failure when no internet network
-   * is available, keeping local/loopback servers reachable offline.
+   * is available, keeping local/loopback servers reachable offline. To retry connection errors against a purely
+   * local/offline server without waiting for external internet, set `networkWaitTimeoutMs: 0`.
    *
    * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
    * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
@@ -388,11 +390,11 @@ export interface DownloadBatchOptions {
    *
    * Instead, the failed file is reported through a `downloadFileFailed` event and the batch continues downloading the
    * remaining files. When all files have finished, `downloadCompleted` fires with `failedCount` set to the number of
-   * HTTP-failed files. If any file fails (`failedCount > 0`), completion notifications are skipped and
-   * `downloadFailedNotificationText` is shown instead when configured. Non-HTTP errors (including HTTP 206 partial
-   * content rejections, connection failures after retries, network wait timeouts, or filesystem errors) still fail the
-   * batch with `downloadFailed`. Defaults to `false` to preserve existing fail-fast behavior. Ignored on Android
-   * DownloadManager batches, iOS, and Web.
+   * failed files (including HTTP-failed files and any batch files stopped individually via `stop()`). If any file fails
+   * (`failedCount > 0`), completion notifications are skipped and `downloadFailedNotificationText` is shown instead
+   * when configured. Non-HTTP errors (including HTTP 206 partial content rejections, connection failures after retries,
+   * network wait timeouts, or filesystem errors) still fail the batch with `downloadFailed`. Defaults to `false` to
+   * preserve existing fail-fast behavior. Ignored on Android DownloadManager batches, iOS, and Web.
    *
    * @default false
    */
@@ -541,7 +543,7 @@ export interface CapacitorDownloaderPlugin {
     eventName: 'downloadCompleted',
     listenerFunc: (result: {
       id: string;
-      /** Number of batch files that failed with HTTP errors when `continueOnHttpError` is `true` */
+      /** Number of batch files that failed with HTTP errors (when `continueOnHttpError` is `true`) or were stopped individually via `stop()` */
       failedCount?: number;
     }) => void,
   ): Promise<PluginListenerHandle>;

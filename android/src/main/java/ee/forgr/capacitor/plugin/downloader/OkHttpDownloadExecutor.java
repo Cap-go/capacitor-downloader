@@ -89,6 +89,7 @@ public class OkHttpDownloadExecutor {
         final boolean wifiOnly;
         final boolean shouldWaitForNetwork;
         boolean waitForNetworkBeforeNextAttempt;
+        boolean initialOfflineWaitUsed;
         boolean parentDirEnsured;
         File parentDir;
         int retriesRemaining;
@@ -707,20 +708,35 @@ public class OkHttpDownloadExecutor {
                             }
                             networkDropped = false;
                         }
-                        if ((DownloadConnectionRetry.isRetryableConnectionFailure(e) || networkDropped) && session.retriesRemaining > 0) {
+                        boolean initialOfflineDiscovery =
+                            !session.wifiOnly &&
+                            !session.initialOfflineWaitUsed &&
+                            networkDropped &&
+                            session.shouldWaitForNetwork &&
+                            session.remainingNetworkWaitNanos() > 0L &&
+                            session.connectionFailureAttempt == 0 &&
+                            active.bytesWritten == 0L;
+                        if (initialOfflineDiscovery) {
+                            session.initialOfflineWaitUsed = true;
+                            session.waitForNetworkBeforeNextAttempt = true;
+                            active.bytesWritten = 0L;
+                            active.bytesTotal = 0L;
+                            active.progress = 0f;
+                            session.reporter.reportProgress(id, 0f);
+                        } else if (
+                            (DownloadConnectionRetry.isRetryableConnectionFailure(e) || networkDropped) && session.retriesRemaining > 0
+                        ) {
                             session.connectionFailureAttempt++;
                             session.retriesRemaining--;
                             active.bytesWritten = 0L;
                             active.bytesTotal = 0L;
                             active.progress = 0f;
                             session.reporter.reportProgress(id, 0f);
-                            if (
-                                !session.wifiOnly &&
-                                networkDropped &&
-                                session.shouldWaitForNetwork &&
-                                session.remainingNetworkWaitNanos() > 0L
-                            ) {
+                            if (!session.wifiOnly && session.shouldWaitForNetwork && session.remainingNetworkWaitNanos() > 0L) {
                                 session.waitForNetworkBeforeNextAttempt = true;
+                                if (!networkDropped) {
+                                    pendingRetryDelayMs = DownloadConnectionRetry.delayMillisForAttempt(session.connectionFailureAttempt);
+                                }
                             } else {
                                 pendingRetryDelayMs = DownloadConnectionRetry.delayMillisForAttempt(session.connectionFailureAttempt);
                             }

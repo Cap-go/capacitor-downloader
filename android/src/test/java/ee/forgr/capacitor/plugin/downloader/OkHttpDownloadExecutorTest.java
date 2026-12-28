@@ -1795,6 +1795,7 @@ public class OkHttpDownloadExecutorTest {
 
         assertTrue(finished.await(5, TimeUnit.SECONDS));
         restorer.join(2_000L);
+        assertEquals("expected wait entry latch to fire before recovery", 0, enteredWait.getCount());
         assertTrue("expected wait loop to execute before Wi-Fi recovery", lookupCalls.get() >= 2);
         assertTrue("expected Wi-Fi recovery to succeed, error=" + error.get(), success.get());
         assertEquals(payload.length, destination.length());
@@ -2140,6 +2141,7 @@ public class OkHttpDownloadExecutorTest {
 
         assertTrue(finished.await(5, TimeUnit.SECONDS));
         restorer.join(2_000L);
+        assertEquals("expected Wi-Fi flap between lookup and recheck", 0, flapped.getCount());
         assertTrue("expected flap recovery to succeed, error=" + error.get(), success.get());
         assertEquals(payload.length, destination.length());
         assertEquals(1, server.getRequestCount());
@@ -2237,6 +2239,7 @@ public class OkHttpDownloadExecutorTest {
         assertTrue(retryReset.await(5, TimeUnit.SECONDS));
         assertTrue(finished.await(10, TimeUnit.SECONDS));
         networkFlapper.join(2_000L);
+        assertEquals("expected first Wi-Fi wait latch to fire", 0, enteredFirstWait.getCount());
         long elapsedFromRetryResetMs = TimeUnit.NANOSECONDS.toMillis(finishNanos.get() - retryResetNanos.get());
         assertFalse(success.get());
         assertEquals("Wi-Fi required for this download (timed out waiting for Wi-Fi)", error.get());
@@ -2833,7 +2836,11 @@ public class OkHttpDownloadExecutorTest {
                 @Override
                 public MockResponse dispatch(RecordedRequest request) {
                     if (activeNetwork.get() == null) {
-                        return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
+                        // Return partial body so active.bytesWritten > 0 consumes the single retry (retriesRemaining 1 -> 0).
+                        return new MockResponse()
+                            .setBody("partial")
+                            .addHeader("Content-Length", "1024")
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
                     }
                     return new MockResponse()
                         .setBody(new okio.Buffer().write(payload))
@@ -2968,7 +2975,11 @@ public class OkHttpDownloadExecutorTest {
                 @Override
                 public MockResponse dispatch(RecordedRequest request) {
                     if (activeNetwork.get() == null) {
-                        return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
+                        // Return partial body so active.bytesWritten > 0 consumes the single retry (retriesRemaining 1 -> 0).
+                        return new MockResponse()
+                            .setBody("partial")
+                            .addHeader("Content-Length", "1024")
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
                     }
                     return new MockResponse()
                         .setBody(new okio.Buffer().write(payload))
@@ -3356,7 +3367,11 @@ public class OkHttpDownloadExecutorTest {
                             .addHeader("Content-Length", String.valueOf(payload.length));
                     }
                     if (activeNetwork.get() == null) {
-                        return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
+                        // Return partial body so active.bytesWritten > 0 consumes the single retry (retriesRemaining 1 -> 0).
+                        return new MockResponse()
+                            .setBody("partial")
+                            .addHeader("Content-Length", "1024")
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
                     }
                     return new MockResponse()
                         .setBody(new okio.Buffer().write(payload))
@@ -3473,6 +3488,181 @@ public class OkHttpDownloadExecutorTest {
             netExecutor.shutdown();
             holderPool.shutdownNow();
             targetPool.shutdownNow();
+        }
+    }
+
+    @Test(timeout = 20_000)
+    public void anyNetworkLostDuringRetryDelayWaitsAndRecoversWithSingleRetry() throws Exception {
+        byte[] payload = "retry-delay-drop-recovered".getBytes(StandardCharsets.UTF_8);
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger(0);
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    if (attempts.getAndIncrement() == 0) {
+                        return new MockResponse()
+                            .setBody("partial")
+                            .addHeader("Content-Length", "1024")
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
+                    }
+                    return new MockResponse()
+                        .setBody(new okio.Buffer().write(payload))
+                        .addHeader("Content-Length", String.valueOf(payload.length));
+                }
+            }
+        );
+
+        Context netContext = Mockito.mock(Context.class);
+        ConnectivityManager cm = Mockito.mock(ConnectivityManager.class);
+        Network cellular1 = Mockito.mock(Network.class);
+        Network cellular2 = Mockito.mock(Network.class);
+        NetworkCapabilities caps = Mockito.mock(NetworkCapabilities.class);
+        AtomicReference<Network> activeNetwork = new AtomicReference<>(cellular1);
+        when(netContext.getApplicationContext()).thenReturn(netContext);
+        when(netContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm);
+        when(cm.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+        when(cm.getNetworkCapabilities(cellular1)).thenReturn(caps);
+        when(cm.getNetworkCapabilities(cellular2)).thenReturn(caps);
+        when(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+        OkHttpDownloadExecutor netExecutor = new OkHttpDownloadExecutor(netContext);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            File destination = new File(tempDir, "retry-delay-loss.bin");
+            CountDownLatch finished = new CountDownLatch(1);
+            CountDownLatch droppedDuringBackoff = new CountDownLatch(1);
+            AtomicBoolean okFlag = new AtomicBoolean(false);
+            AtomicReference<String> error = new AtomicReference<>();
+            OkHttpDownloadExecutor.ActiveDownload res = netExecutor.beginTransfer("retry-delay-loss");
+            assertNotNull(res);
+            netExecutor.start(
+                res,
+                server.url("/retry-delay-loss").toString(),
+                destination,
+                new JSObject(),
+                "cellular",
+                1,
+                5_000L,
+                null,
+                (id, progress) -> {
+                    if (progress == 0f && droppedDuringBackoff.getCount() > 0) {
+                        // Simulate network loss during the 5s retry delay.
+                        activeNetwork.set(null);
+                        droppedDuringBackoff.countDown();
+                    }
+                },
+                (id, ok, cancelled, errorMessage) -> {
+                    okFlag.set(ok);
+                    error.set(errorMessage);
+                    finished.countDown();
+                },
+                pool
+            );
+
+            assertTrue(droppedDuringBackoff.await(5, TimeUnit.SECONDS));
+            // Wait until the 5s retry delay elapses and the transfer parks waiting for network instead of failing offline.
+            long parkDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            while (!netExecutor.hasActiveSharedNetworkPollForTests() && System.nanoTime() < parkDeadline) {
+                Thread.sleep(25L);
+            }
+            assertTrue(netExecutor.hasActiveSharedNetworkPollForTests());
+            assertEquals(1, netExecutor.parkedTransferCount());
+            assertEquals(1, finished.getCount());
+
+            activeNetwork.set(cellular2);
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+            assertTrue("expected recovery after retry-delay drop, error=" + error.get(), okFlag.get());
+            assertNull(error.get());
+            assertEquals(2, server.getRequestCount());
+            assertArrayEquals(payload, java.nio.file.Files.readAllBytes(destination.toPath()));
+            assertEquals(0, netExecutor.parkedTransferCount());
+            assertFalse(netExecutor.hasActiveSharedNetworkPollForTests());
+            awaitAllTransferSlotsAvailable(netExecutor);
+        } finally {
+            netExecutor.shutdown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test(timeout = 20_000)
+    public void anyNetworkStartingOfflinePreservesRetryForFirstOnlineAttemptDrop() throws Exception {
+        byte[] payload = "offline-start-retry-preserved".getBytes(StandardCharsets.UTF_8);
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger(0);
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    int attempt = attempts.getAndIncrement();
+                    if (attempt == 0) {
+                        return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
+                    }
+                    if (attempt == 1) {
+                        return new MockResponse()
+                            .setBody("partial")
+                            .addHeader("Content-Length", "1024")
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
+                    }
+                    return new MockResponse()
+                        .setBody(new okio.Buffer().write(payload))
+                        .addHeader("Content-Length", String.valueOf(payload.length));
+                }
+            }
+        );
+
+        Context netContext = Mockito.mock(Context.class);
+        ConnectivityManager cm = Mockito.mock(ConnectivityManager.class);
+        Network cellular = Mockito.mock(Network.class);
+        NetworkCapabilities caps = Mockito.mock(NetworkCapabilities.class);
+        AtomicReference<Network> activeNetwork = new AtomicReference<>(null);
+        when(netContext.getApplicationContext()).thenReturn(netContext);
+        when(netContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm);
+        when(cm.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+        when(cm.getNetworkCapabilities(cellular)).thenReturn(caps);
+        when(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+        OkHttpDownloadExecutor netExecutor = new OkHttpDownloadExecutor(netContext);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            File destination = new File(tempDir, "offline-start-retry.bin");
+            CountDownLatch finished = new CountDownLatch(1);
+            AtomicBoolean okFlag = new AtomicBoolean(false);
+            AtomicReference<String> error = new AtomicReference<>();
+            OkHttpDownloadExecutor.ActiveDownload res = netExecutor.beginTransfer("offline-start-retry");
+            assertNotNull(res);
+            netExecutor.start(
+                res,
+                server.url("/offline-start-retry").toString(),
+                destination,
+                new JSObject(),
+                "cellular",
+                1,
+                5_000L,
+                null,
+                (id, progress) -> {},
+                (id, ok, cancelled, errorMessage) -> {
+                    okFlag.set(ok);
+                    error.set(errorMessage);
+                    finished.countDown();
+                },
+                pool
+            );
+
+            assertEquals(1, netExecutor.parkedTransferCount());
+            activeNetwork.set(cellular);
+
+            assertTrue(finished.await(12, TimeUnit.SECONDS));
+            assertTrue("expected retry preserved after offline start, error=" + error.get(), okFlag.get());
+            assertNull(error.get());
+            assertEquals(3, server.getRequestCount());
+            assertArrayEquals(payload, java.nio.file.Files.readAllBytes(destination.toPath()));
+            assertEquals(0, netExecutor.parkedTransferCount());
+            assertFalse(netExecutor.hasActiveSharedNetworkPollForTests());
+            awaitAllTransferSlotsAvailable(netExecutor);
+        } finally {
+            netExecutor.shutdown();
+            pool.shutdownNow();
         }
     }
 

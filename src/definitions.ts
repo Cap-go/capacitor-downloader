@@ -193,12 +193,25 @@ export interface DownloadOptions {
    *
    * Defaults to `0` (no retries). On a retry, the file is downloaded again from the start after a delay of
    * 5 seconds times the attempt number (5 s, then 10 s, then 15 s, and so on). Progress for the file resets to 0.
+   * On Android OkHttp when `retries > 0` and `network` is `'wifi-only'`, the transfer waits for an allowed network
+   * up to `networkWaitTimeoutMs` before failing instead of failing immediately when Wi-Fi is unavailable or drops.
    * HTTP errors, cancellation, and file-system errors are not retried. Android DownloadManager and Web ignore this option.
    *
    * @default 0
    * @since 8.9.0
    */
   retries?: number;
+  /**
+   * Maximum time in milliseconds to wait for an allowed network (such as Wi-Fi when `network` is `'wifi-only'`)
+   * when `retries` is greater than `0` on Android OkHttp downloads.
+   *
+   * Defaults to `300000` (5 minutes), capped at `3600000` (1 hour). Set to `0` to fail immediately when an allowed
+   * network is unavailable. Negative values are rejected. Ignored when `retries` is `0`, and ignored on Android
+   * DownloadManager, iOS (where URLSession waits natively), and Web.
+   *
+   * @default 300000
+   */
+  networkWaitTimeoutMs?: number;
   /**
    * Multi-file batches use `files` instead. Omit for single-file downloads.
    *
@@ -214,7 +227,7 @@ export interface DownloadOptions {
  *
  * **Process death:** On Android, batch state lives in memory only and is lost when the host process is killed. DownloadManager batch work may still finish in the system, but the plugin does not rebuild batch progress. OkHttp batch transfers stop when the process is killed and are not resumed. On iOS, batch metadata is persisted in `DownloadBatchStore` (UserDefaults) and restored when the plugin initializes.
  *
- * When one file fails, remaining transfers are cancelled. Files that already finished successfully stay on disk. On Android DownloadManager batches, completed children stop being tracked without calling DownloadManager.remove on them. On OkHttp batches, in-flight transfers are cancelled without deleting files that already finished.
+ * When one file fails, remaining transfers are cancelled. Files that already finished successfully stay on disk. On Android DownloadManager batches, completed children stop being tracked without calling DownloadManager.remove on them. On OkHttp batches, in-flight transfers are cancelled without deleting files that already finished. Set `continueOnHttpError: true` on Android OkHttp batches to keep downloading past per-file HTTP errors and report each failed file via `downloadFileFailed`.
  *
  * **`stop({ id })` on a batch id:** On iOS, deletes every path stored via `recordMovedDestination` for that batch (files written before `stop()`). A later batch failure does not delete those paths; only `stop()` removes them. On Android DownloadManager batches, removes active DownloadManager entries for in-flight children; finished children stay on disk. On OkHttp batches, cancels in-flight transfers and removes their temp files; files from children that already finished stay on disk.
  */
@@ -225,7 +238,7 @@ export interface DownloadBatchOptions {
    * Download multiple files as one native-owned batch.
    *
    * The batch shares the top-level `id`. Progress events use `progress` and `fileProgress` from 0 to 1 (same scale as DownloadTask).
-   * `downloadCompleted` fires once when every file succeeds. Any failure cancels the batch.
+   * `downloadCompleted` fires once when every file succeeds (or when every file settles if `continueOnHttpError` is `true` on Android OkHttp batches). By default any failure cancels the batch; set `continueOnHttpError: true` on Android OkHttp batches to keep going past per-file HTTP errors.
    * There is no fixed maximum file count. On Android, each file uses the batch `androidHttpEngine` rules (DownloadManager or OkHttp when all files resolve to the same engine). On Android, single-file OkHttp downloads and all-OkHttp batches share one fair queue capped at 4 concurrent transfers. On iOS, URLSession queues work per host.
    *
    * @since 8.7.0
@@ -340,13 +353,38 @@ export interface DownloadBatchOptions {
    * Number of times to retry each file after a connection failure (OkHttp on Android and iOS URLSession).
    *
    * Defaults to `0` (no retries). Applied to every entry in `files`. See {@link DownloadOptions.retries} for delay and
-   * error rules. While one file retries, the batch continues and other files are unaffected. Android DownloadManager
-   * batches ignore this option.
+   * error rules. While one file retries, the batch continues and other files are unaffected. On Android OkHttp when
+   * `retries > 0` and `network` is `'wifi-only'`, transfers wait for an allowed network up to `networkWaitTimeoutMs`
+   * before failing instead of failing immediately when Wi-Fi is unavailable or drops. Android DownloadManager batches
+   * ignore this option.
    *
    * @default 0
    * @since 8.9.0
    */
   retries?: number;
+  /**
+   * Maximum time in milliseconds to wait for an allowed network (such as Wi-Fi when `network` is `'wifi-only'`)
+   * when `retries` is greater than `0` on Android OkHttp batch downloads.
+   *
+   * Defaults to `300000` (5 minutes), capped at `3600000` (1 hour). Set to `0` to fail immediately when an allowed
+   * network is unavailable. Negative values are rejected. Ignored when `retries` is `0`, and ignored on Android
+   * DownloadManager, iOS (where URLSession waits natively), and Web.
+   *
+   * @default 300000
+   */
+  networkWaitTimeoutMs?: number;
+  /**
+   * When `true`, an HTTP status error on one file in an Android OkHttp batch does not cancel the remaining files.
+   *
+   * Instead, the failed file is reported through a `downloadFileFailed` event and the batch continues downloading the
+   * remaining files. When all files have finished, `downloadCompleted` fires with `failedCount` set to the number of
+   * HTTP-failed files. Non-HTTP errors (such as connection failures after retries, network wait timeouts, or filesystem
+   * errors) still fail the batch with `downloadFailed`. Defaults to `false` to preserve existing fail-fast behavior.
+   * Ignored on Android DownloadManager batches, iOS, and Web.
+   *
+   * @default false
+   */
+  continueOnHttpError?: boolean;
   /**
    * iOS 26 and later: run the whole batch in one `BGContinuedProcessingTask` that shows `title` and `description`, see
    * {@link DownloadOptions.iosContinuedProcessing}. If the task expires, the batch fails with `downloadFailed`.
@@ -489,7 +527,30 @@ export interface CapacitorDownloaderPlugin {
    */
   addListener(
     eventName: 'downloadCompleted',
-    listenerFunc: (result: { id: string }) => void,
+    listenerFunc: (result: {
+      id: string;
+      /** Number of batch files that failed with HTTP errors when `continueOnHttpError` is `true` */
+      failedCount?: number;
+    }) => void,
+  ): Promise<PluginListenerHandle>;
+
+  /**
+   * Listen for per-file HTTP failures within a batch when `continueOnHttpError` is `true`.
+   * Fired for each file that fails with an HTTP status error while the remaining batch continues.
+   *
+   * @param eventName - Must be 'downloadFileFailed'
+   * @param listenerFunc - Callback receiving per-file error information
+   * @returns Promise with listener handle for removal
+   */
+  addListener(
+    eventName: 'downloadFileFailed',
+    listenerFunc: (error: {
+      id: string;
+      fileIndex: number;
+      error: string;
+      /** HTTP status code returned by the server, when available */
+      statusCode?: number;
+    }) => void,
   ): Promise<PluginListenerHandle>;
 
   /**

@@ -214,6 +214,65 @@ public class CapacitorDownloaderPlugin extends Plugin {
         return downloadGenerations.get(id);
     }
 
+    private static Long readOptionalLongOption(PluginCall call, String key) {
+        JSObject data = call.getData();
+        if (data != null && data.has(key) && !data.isNull(key)) {
+            Object raw = data.opt(key);
+            if (raw instanceof Boolean || !(raw instanceof Number)) {
+                throw new IllegalArgumentException(key + " must be a number");
+            }
+            if (raw instanceof Double d) {
+                if (!Double.isFinite(d)) {
+                    throw new IllegalArgumentException(key + " must be a finite number");
+                }
+                if (d < 0d) {
+                    return -1L;
+                }
+                return d >= Long.MAX_VALUE ? Long.MAX_VALUE : d.longValue();
+            }
+            if (raw instanceof Float f) {
+                if (!Float.isFinite(f)) {
+                    throw new IllegalArgumentException(key + " must be a finite number");
+                }
+                if (f < 0f) {
+                    return -1L;
+                }
+                return f >= Long.MAX_VALUE ? Long.MAX_VALUE : f.longValue();
+            }
+            if (raw instanceof java.math.BigDecimal bd) {
+                if (bd.signum() < 0) {
+                    return -1L;
+                }
+                return bd.compareTo(java.math.BigDecimal.valueOf(Long.MAX_VALUE)) >= 0 ? Long.MAX_VALUE : bd.longValue();
+            }
+            if (raw instanceof java.math.BigInteger bi) {
+                if (bi.signum() < 0) {
+                    return -1L;
+                }
+                return bi.compareTo(java.math.BigInteger.valueOf(Long.MAX_VALUE)) >= 0 ? Long.MAX_VALUE : bi.longValue();
+            }
+            return ((Number) raw).longValue();
+        }
+        Long longValue = call.getLong(key);
+        if (longValue != null) {
+            return longValue;
+        }
+        Integer intValue = call.getInt(key);
+        return intValue != null ? intValue.longValue() : null;
+    }
+
+    private static boolean readOptionalBooleanOption(PluginCall call, String key) {
+        JSObject data = call.getData();
+        if (data != null && data.has(key) && !data.isNull(key)) {
+            Object raw = data.opt(key);
+            if (!(raw instanceof Boolean)) {
+                throw new IllegalArgumentException(key + " must be a boolean");
+            }
+            return (Boolean) raw;
+        }
+        return Boolean.TRUE.equals(call.getBoolean(key));
+    }
+
     private static boolean usesExtendedDestinationRoots(String androidHttpEngine) {
         if (androidHttpEngine == null || androidHttpEngine.isEmpty()) {
             return false;
@@ -305,8 +364,12 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         if (httpEngine == AndroidHttpEngineSelector.Engine.OKHTTP) {
             final int retries;
+            final long networkWaitTimeoutMs;
             try {
                 retries = DownloadConnectionRetry.normalizeRetries(call.getInt("retries"));
+                networkWaitTimeoutMs = DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(
+                    readOptionalLongOption(call, "networkWaitTimeoutMs")
+                );
             } catch (IllegalArgumentException e) {
                 call.reject(e.getMessage(), e);
                 return;
@@ -324,7 +387,8 @@ public class CapacitorDownloaderPlugin extends Plugin {
                 call.getString("description"),
                 completionNotificationText,
                 failedNotificationText,
-                retries
+                retries,
+                networkWaitTimeoutMs
             );
             return;
         }
@@ -459,13 +523,27 @@ public class CapacitorDownloaderPlugin extends Plugin {
             return;
         }
 
+        final boolean continueOnHttpError;
+        try {
+            continueOnHttpError = readOptionalBooleanOption(call, "continueOnHttpError");
+        } catch (IllegalArgumentException e) {
+            call.reject(e.getMessage(), e);
+            return;
+        }
+
         final String notification = call.getString("notification");
         final long batchGeneration = nextGeneration(batchId);
         final String completionNotificationText = call.getString("downloadCompletedNotificationText");
         final String failedNotificationText = call.getString("downloadFailedNotificationText");
         setDownloadNotificationTexts(batchId, completionNotificationText, failedNotificationText, batchGeneration);
 
-        final DownloadBatchState batchState = new DownloadBatchState(batchId, files.length(), batchGeneration, notification);
+        final DownloadBatchState batchState = new DownloadBatchState(
+            batchId,
+            files.length(),
+            batchGeneration,
+            notification,
+            continueOnHttpError
+        );
         if (!reserveBatchRootIfAvailable(batchId, batchState)) {
             removeDownloadNotificationTexts(batchId, batchGeneration);
             call.reject("Download already exists");
@@ -523,14 +601,28 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         if (!fileRequests.isEmpty() && fileRequests.get(0).okHttp) {
             final int batchRetries;
+            final long networkWaitTimeoutMs;
             try {
                 batchRetries = DownloadConnectionRetry.normalizeRetries(call.getInt("retries"));
+                networkWaitTimeoutMs = DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(
+                    readOptionalLongOption(call, "networkWaitTimeoutMs")
+                );
             } catch (IllegalArgumentException e) {
                 rollbackBatch(batchState);
                 call.reject(e.getMessage(), e);
                 return;
             }
-            downloadBatchWithOkHttp(call, batchState, fileRequests, headers, network, notification, batchRetries, lengthHeader);
+            downloadBatchWithOkHttp(
+                call,
+                batchState,
+                fileRequests,
+                headers,
+                network,
+                notification,
+                batchRetries,
+                networkWaitTimeoutMs,
+                lengthHeader
+            );
             return;
         }
 
@@ -662,10 +754,12 @@ public class CapacitorDownloaderPlugin extends Plugin {
         String network,
         String notification,
         int retries,
+        long networkWaitTimeoutMs,
         String lengthHeader
     ) {
         final String batchId = batch.batchId;
-        if (!okHttpDownloadExecutor.isWifiSatisfied(network)) {
+        final boolean willWaitForWifi = retries > 0 && networkWaitTimeoutMs > 0L;
+        if (!willWaitForWifi && !okHttpDownloadExecutor.isWifiSatisfied(network)) {
             rollbackBatch(batch);
             call.reject("Wi-Fi required for this download");
             return;
@@ -709,7 +803,16 @@ public class CapacitorDownloaderPlugin extends Plugin {
                 okHttpDownloadExecutor.abandonTransfer(reservations.get(i));
                 continue;
             }
-            startOkHttpBatchFile(batch, fileRequests.get(i), reservations.get(i), headers, network, retries, lengthHeader);
+            startOkHttpBatchFile(
+                batch,
+                fileRequests.get(i),
+                reservations.get(i),
+                headers,
+                network,
+                retries,
+                networkWaitTimeoutMs,
+                lengthHeader
+            );
         }
     }
 
@@ -720,6 +823,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         JSObject headers,
         String network,
         int retries,
+        long networkWaitTimeoutMs,
         String lengthHeader
     ) {
         final String batchId = batch.batchId;
@@ -736,6 +840,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     headers,
                     network,
                     retries,
+                    networkWaitTimeoutMs,
                     lengthHeader,
                     (childId, progress) ->
                         handler.post(() -> {
@@ -756,9 +861,17 @@ public class CapacitorDownloaderPlugin extends Plugin {
                                 return;
                             }
                             long[] bytes = okHttpDownloadExecutor.progressBytes(childId);
+                            int httpStatusCode = reservation.httpStatusCode;
                             okHttpDownloadExecutor.clearCompleted(reservation);
                             if (success) {
                                 completeOkHttpBatchFile(batch, fileRequest.index, bytes[0], bytes[1]);
+                            } else if (batch.continueOnHttpError && httpStatusCode > 0) {
+                                failOkHttpBatchFileAndContinue(
+                                    batch,
+                                    fileRequest.index,
+                                    errorMessage != null ? errorMessage : "HTTP " + httpStatusCode,
+                                    httpStatusCode
+                                );
                             } else {
                                 failOkHttpBatch(batch, errorMessage != null ? errorMessage : "Download failed", fileRequest.index);
                             }
@@ -785,6 +898,30 @@ public class CapacitorDownloaderPlugin extends Plugin {
             BatchFileCompletionResult completion = completeBatchFile(batch, fileIndex, bytesWritten, bytesTotal);
             if (completion.allDone) {
                 finishOkHttpBatchIfCurrent(batch, true, !completion.usedCustomCompletionNotification);
+            }
+        }
+    }
+
+    private void failOkHttpBatchFileAndContinue(DownloadBatchState batch, int fileIndex, String error, int httpStatusCode) {
+        synchronized (okHttpBatchHandoffLock) {
+            DownloadBatchState current = batches.get(batch.batchId);
+            if (current != batch || batch.failed.get() || batch.cancelled.get()) {
+                return;
+            }
+            boolean allSettled = batch.markFileFailed(fileIndex);
+            JSObject failedFileData = new JSObject();
+            failedFileData.put("id", batch.batchId);
+            failedFileData.put("fileIndex", fileIndex);
+            failedFileData.put("error", error);
+            failedFileData.put("statusCode", httpStatusCode);
+            notifyListeners("downloadFileFailed", failedFileData);
+            if (allSettled) {
+                BatchFileCompletionResult completion = finalizeBatchCompletion(batch);
+                if (completion.allDone) {
+                    finishOkHttpBatchIfCurrent(batch, true, !completion.usedCustomCompletionNotification);
+                }
+            } else {
+                okHttpProgressNotifier.update(batch.batchId, batch.overallProgress());
             }
         }
     }
@@ -855,7 +992,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
     private void cancelOkHttpBatchFiles(DownloadBatchState batch, List<BatchFileRequest> fileRequests) {
         for (BatchFileRequest fileRequest : fileRequests) {
             String childId = DownloadBatchState.fileTaskId(batch.batchId, batch.generation, fileRequest.index);
-            if (!batch.isFileCompleted(fileRequest.index)) {
+            if (!batch.isFileCompleted(fileRequest.index) && !batch.isFileFailed(fileRequest.index)) {
                 okHttpDownloadExecutor.cancelUnlessCommitted(childId, fileRequest.destinationFile);
             }
         }
@@ -1092,28 +1229,37 @@ public class CapacitorDownloaderPlugin extends Plugin {
         notifyBatchProgress(batchId, fileIndex, 1f, bytesDownloaded, bytesTotal);
 
         if (allDone) {
-            final long storedGeneration = batch.generation;
-            stopBatchProgressPolling(batchId, storedGeneration);
-            if (!batches.remove(batchId, expectedBatch)) {
-                return BatchFileCompletionResult.IN_PROGRESS;
-            }
-            for (String childId : new ArrayList<>(batch.ownedChildIds)) {
-                unregisterBatchChild(batchId, childId);
-            }
-            batch.ownedChildIds.clear();
-
-            JSObject completedData = new JSObject();
-            completedData.put("id", batchId);
-            notifyListeners("downloadCompleted", completedData);
-            String completionText = completedNotificationStore.takeText(batchId, storedGeneration);
-            boolean usedCustomCompletionNotification = completionText != null;
-            if (usedCustomCompletionNotification) {
-                DownloadCompletedNotificationPresenter.showIfAllowed(getContext(), batchId, completionText);
-            }
-            discardFailedNotificationText(batchId, storedGeneration);
-            return new BatchFileCompletionResult(true, usedCustomCompletionNotification);
+            return finalizeBatchCompletion(expectedBatch);
         }
         return BatchFileCompletionResult.IN_PROGRESS;
+    }
+
+    private BatchFileCompletionResult finalizeBatchCompletion(DownloadBatchState expectedBatch) {
+        final String batchId = expectedBatch.batchId;
+        final long storedGeneration = expectedBatch.generation;
+        stopBatchProgressPolling(batchId, storedGeneration);
+        if (!batches.remove(batchId, expectedBatch)) {
+            return BatchFileCompletionResult.IN_PROGRESS;
+        }
+        for (String childId : new ArrayList<>(expectedBatch.ownedChildIds)) {
+            unregisterBatchChild(batchId, childId);
+        }
+        expectedBatch.ownedChildIds.clear();
+
+        JSObject completedData = new JSObject();
+        completedData.put("id", batchId);
+        int failedCount = expectedBatch.failedCount();
+        if (failedCount > 0) {
+            completedData.put("failedCount", failedCount);
+        }
+        notifyListeners("downloadCompleted", completedData);
+        String completionText = completedNotificationStore.takeText(batchId, storedGeneration);
+        boolean usedCustomCompletionNotification = completionText != null;
+        if (usedCustomCompletionNotification) {
+            DownloadCompletedNotificationPresenter.showIfAllowed(getContext(), batchId, completionText);
+        }
+        discardFailedNotificationText(batchId, storedGeneration);
+        return new BatchFileCompletionResult(true, usedCustomCompletionNotification);
     }
 
     private void downloadWithOkHttp(
@@ -1129,7 +1275,8 @@ public class CapacitorDownloaderPlugin extends Plugin {
         String description,
         String completionNotificationText,
         String failedNotificationText,
-        int retries
+        int retries,
+        long networkWaitTimeoutMs
     ) {
         if (notification == null) {
             notification = "completed";
@@ -1156,7 +1303,8 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     return;
                 }
 
-                if (!okHttpDownloadExecutor.isWifiSatisfied(network)) {
+                final boolean willWaitForWifi = retries > 0 && networkWaitTimeoutMs > 0L;
+                if (!willWaitForWifi && !okHttpDownloadExecutor.isWifiSatisfied(network)) {
                     downloads.remove(id, pendingToken);
                     okHttpDestinationFiles.remove(id);
                     removeDownloadNotificationTexts(id, storedGeneration);
@@ -1198,6 +1346,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
                             headers,
                             network,
                             retries,
+                            networkWaitTimeoutMs,
                             lengthHeader,
                             (downloadId, progress) ->
                                 handler.post(() -> {
@@ -1845,6 +1994,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
         result.put("id", id);
         if (batch.failed.get() || batch.cancelled.get()) {
             result.put("state", "ERROR");
+        } else if (batch.isFileFailed(parts.fileIndex)) {
+            result.put("state", "ERROR");
+            result.put("progress", 0);
         } else if (batch.isFileCompleted(parts.fileIndex)) {
             result.put("state", "DONE");
             result.put("progress", 1);

@@ -2,7 +2,7 @@
  * Type-level compatibility checks for DownloadOptions and DownloadBatchOptions.
  * Compiled via `bun run check:types`.
  */
-import type { DownloadBatchOptions, DownloadOptions } from './definitions';
+import type { CapacitorDownloaderPlugin, DownloadBatchOptions, DownloadOptions } from './definitions';
 
 type SingleWithoutId = Omit<DownloadOptions, 'id'>;
 
@@ -21,11 +21,31 @@ const singleOk: ClientDownloadPayload = {
   id: 'single',
   url: 'https://example.com/file',
   destination: 'pack/file.zip',
+  networkWaitTimeoutMs: 60000,
 };
 
 const batchOk: BatchOnlyPayload = {
   id: 'batch',
   files: [{ url: 'https://example.com/a.zip', destination: 'a.zip' }],
+  networkWaitTimeoutMs: 60000,
+  continueOnHttpError: true,
+};
+
+const checkListeners = (plugin: CapacitorDownloaderPlugin) => {
+  void plugin.addListener('downloadCompleted', (result) => {
+    const failedCount: number | undefined = result.failedCount;
+    void failedCount;
+  });
+  void plugin.addListener('downloadFileFailed', (error) => {
+    const id: string = error.id;
+    const fileIndex: number = error.fileIndex;
+    const message: string = error.error;
+    const statusCode: number | undefined = error.statusCode;
+    void id;
+    void fileIndex;
+    void message;
+    void statusCode;
+  });
 };
 
 const mixedSingleShape = {
@@ -49,3 +69,4 @@ void readDestination;
 void readUrl;
 void singleOk;
 void batchOk;
+void checkListeners;

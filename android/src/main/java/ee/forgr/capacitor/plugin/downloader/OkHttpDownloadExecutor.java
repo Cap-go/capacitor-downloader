@@ -5,7 +5,6 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
-import android.os.SystemClock;
 import com.getcapacitor.JSObject;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -34,6 +33,7 @@ public class OkHttpDownloadExecutor {
     private static final int MAX_CONCURRENT_TRANSFERS = 4;
     private static final long WIFI_DISCOVERY_WAIT_MS = 1_500L;
     private static final long WIFI_DISCOVERY_POLL_MS = 50L;
+    private static final long WIFI_WAIT_CALLBACK_POLL_MS = 500L;
     private static final long WIFI_CALLBACK_REGISTER_BACKOFF_MS = 5_000L;
 
     public enum State {
@@ -52,6 +52,7 @@ public class OkHttpDownloadExecutor {
         public volatile long bytesWritten;
         public volatile long bytesTotal;
         public volatile String errorMessage;
+        public volatile int httpStatusCode;
         public volatile Call call;
         public volatile File tempFile;
         public volatile File committedDestination;
@@ -70,21 +71,40 @@ public class OkHttpDownloadExecutor {
     private final ConnectivityManager connectivityManager;
     private final LongSupplier monotonicTimeNs;
     private final Set<Network> trackedWifiNetworks = ConcurrentHashMap.newKeySet();
+    private final Object wifiWaitLock = new Object();
     private final ConnectivityManager.NetworkCallback wifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network network) {
             trackedWifiNetworks.add(network);
+            signalWifiStateChanged();
+        }
+
+        @Override
+        public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+            if (
+                network != null &&
+                networkCapabilities != null &&
+                networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                trackedWifiNetworks.add(network);
+            } else if (network != null) {
+                trackedWifiNetworks.remove(network);
+            }
+            signalWifiStateChanged();
         }
 
         @Override
         public void onLost(Network network) {
             trackedWifiNetworks.remove(network);
+            signalWifiStateChanged();
         }
     };
     private final Object wifiNetworkCallbackLock = new Object();
     private volatile boolean shutdown;
     private volatile boolean wifiNetworkCallbackRegistered;
-    private long wifiNetworkCallbackRegisterBackoffUntilMs;
+    private boolean wifiCallbackBackoffActive;
+    private long wifiCallbackBackoffStartNanos;
     private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
@@ -141,6 +161,7 @@ public class OkHttpDownloadExecutor {
             return;
         }
         reserved.cancelled.set(true);
+        signalWifiStateChanged();
         if (activeDownloads.remove(reserved.id, reserved)) {
             Call call = reserved.call;
             if (call != null) {
@@ -156,6 +177,32 @@ public class OkHttpDownloadExecutor {
         JSObject headers,
         String network,
         int maxRetries,
+        String lengthHeader,
+        ProgressReporter reporter,
+        CompletionListener completionListener
+    ) {
+        start(
+            reserved,
+            url,
+            destinationFile,
+            headers,
+            network,
+            maxRetries,
+            DownloadConnectionRetry.DEFAULT_NETWORK_WAIT_TIMEOUT_MS,
+            lengthHeader,
+            reporter,
+            completionListener
+        );
+    }
+
+    public void start(
+        ActiveDownload reserved,
+        String url,
+        File destinationFile,
+        JSObject headers,
+        String network,
+        int maxRetries,
+        long networkWaitTimeoutMs,
         String lengthHeader,
         ProgressReporter reporter,
         CompletionListener completionListener
@@ -199,10 +246,12 @@ public class OkHttpDownloadExecutor {
 
             int retriesRemaining = Math.max(0, maxRetries);
             int connectionFailureAttempt = 0;
+            final boolean shouldWaitForWifi = "wifi-only".equals(network) && maxRetries > 0 && networkWaitTimeoutMs > 0L;
 
             attemptLoop: while (true) {
                 File tempFile = null;
                 try {
+                    active.httpStatusCode = 0;
                     synchronized (active) {
                         if (active.cancelled.get()) {
                             finishCancelled(active, null, id, completionListener);
@@ -212,10 +261,24 @@ public class OkHttpDownloadExecutor {
 
                     Network wifiNetwork = null;
                     if ("wifi-only".equals(network)) {
-                        wifiNetwork = resolveWifiNetworkForTransfer(network);
+                        wifiNetwork = resolveWifiNetworkForTransfer(network, active, shouldWaitForWifi ? networkWaitTimeoutMs : 0L);
+                        if (active.cancelled.get()) {
+                            finishCancelled(active, null, id, completionListener);
+                            return;
+                        }
+                        if (Thread.currentThread().isInterrupted()) {
+                            active.state = State.ERROR;
+                            active.errorMessage = "Download interrupted";
+                            completionListener.onFinished(id, false, false, active.errorMessage);
+                            return;
+                        }
                         if (wifiNetwork == null || !isWifiNetworkUsable(wifiNetwork)) {
                             active.state = State.ERROR;
-                            active.errorMessage = "Wi-Fi required for this download";
+                            active.errorMessage = shutdown
+                                ? "Download manager is shutting down"
+                                : shouldWaitForWifi
+                                  ? "Wi-Fi required for this download (timed out waiting for Wi-Fi)"
+                                  : "Wi-Fi required for this download";
                             completionListener.onFinished(id, false, false, active.errorMessage);
                             return;
                         }
@@ -271,6 +334,7 @@ public class OkHttpDownloadExecutor {
                         int code = response.code();
                         if (code == 206) {
                             active.state = State.ERROR;
+                            active.httpStatusCode = code;
                             active.errorMessage = "Partial content (HTTP 206) is not supported";
                             tempFile.delete();
                             completionListener.onFinished(id, false, false, active.errorMessage);
@@ -279,6 +343,7 @@ public class OkHttpDownloadExecutor {
 
                         if (!response.isSuccessful()) {
                             active.state = State.ERROR;
+                            active.httpStatusCode = code;
                             active.errorMessage = "HTTP " + code;
                             tempFile.delete();
                             completionListener.onFinished(id, false, false, active.errorMessage);
@@ -355,7 +420,9 @@ public class OkHttpDownloadExecutor {
                         completionListener.onFinished(id, false, false, active.errorMessage);
                         return;
                     }
-                    if (DownloadConnectionRetry.isRetryableConnectionFailure(e) && retriesRemaining > 0) {
+                    boolean wifiDropped =
+                        "wifi-only".equals(network) && (active.boundWifiNetwork == null || !isWifiNetworkUsable(active.boundWifiNetwork));
+                    if ((DownloadConnectionRetry.isRetryableConnectionFailure(e) || wifiDropped) && retriesRemaining > 0) {
                         connectionFailureAttempt++;
                         active.bytesWritten = 0L;
                         active.bytesTotal = 0L;
@@ -367,6 +434,12 @@ public class OkHttpDownloadExecutor {
                             if (active.cancelled.get()) {
                                 active.state = State.CANCELLED;
                                 completionListener.onFinished(id, false, true, null);
+                                return;
+                            }
+                            if (shutdown) {
+                                active.state = State.ERROR;
+                                active.errorMessage = "Download manager is shutting down";
+                                completionListener.onFinished(id, false, false, active.errorMessage);
                                 return;
                             }
                             long slice = Math.min(200L, delayMs - slept);
@@ -481,11 +554,21 @@ public class OkHttpDownloadExecutor {
         return defaultClient.newBuilder().socketFactory(new NetworkBoundSocketFactory(wifiNetwork)).build();
     }
 
+    private void signalWifiStateChanged() {
+        synchronized (wifiWaitLock) {
+            wifiWaitLock.notifyAll();
+        }
+    }
+
     Network resolveWifiNetworkForTransfer(String network) {
+        return resolveWifiNetworkForTransfer(network, null, 0L);
+    }
+
+    Network resolveWifiNetworkForTransfer(String network, ActiveDownload active, long waitTimeoutMs) {
         if (!"wifi-only".equals(network)) {
             return null;
         }
-        return findWifiNetwork();
+        return findWifiNetwork(active, waitTimeoutMs);
     }
 
     private boolean wifiNetworkCallbacksSupported() {
@@ -511,8 +594,11 @@ public class OkHttpDownloadExecutor {
             if (shutdown || wifiNetworkCallbackRegistered || connectivityManager == null || !wifiNetworkCallbacksSupported()) {
                 return;
             }
-            long now = SystemClock.uptimeMillis();
-            if (now < wifiNetworkCallbackRegisterBackoffUntilMs) {
+            long nowNanos = System.nanoTime();
+            if (
+                wifiCallbackBackoffActive &&
+                TimeUnit.NANOSECONDS.toMillis(nowNanos - wifiCallbackBackoffStartNanos) < WIFI_CALLBACK_REGISTER_BACKOFF_MS
+            ) {
                 return;
             }
             try {
@@ -522,46 +608,66 @@ public class OkHttpDownloadExecutor {
                     .build();
                 connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
                 wifiNetworkCallbackRegistered = true;
-                wifiNetworkCallbackRegisterBackoffUntilMs = 0L;
+                wifiCallbackBackoffActive = false;
             } catch (RuntimeException registrationFailure) {
-                wifiNetworkCallbackRegisterBackoffUntilMs = now + WIFI_CALLBACK_REGISTER_BACKOFF_MS;
+                wifiCallbackBackoffActive = true;
+                wifiCallbackBackoffStartNanos = nowNanos;
             }
         }
     }
 
-    private Network findWifiNetwork() {
+    private Network findWifiNetwork(ActiveDownload active, long waitTimeoutMs) {
         if (shutdown || connectivityManager == null) {
             return null;
         }
-        Network active = connectivityManager.getActiveNetwork();
-        if (active != null && isWifiNetworkUsable(active)) {
-            return active;
+        Network activeNetwork = connectivityManager.getActiveNetwork();
+        if (activeNetwork != null && isWifiNetworkUsable(activeNetwork)) {
+            return activeNetwork;
         }
         ensureWifiNetworkCallback();
-        if (!wifiNetworkCallbackRegistered) {
-            return null;
-        }
         Network tracked = firstUsableTrackedWifiNetwork();
         if (tracked != null) {
             return tracked;
         }
-        long deadline = SystemClock.uptimeMillis() + WIFI_DISCOVERY_WAIT_MS;
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (shutdown) {
+        long effectiveWaitMs = waitTimeoutMs > 0L ? waitTimeoutMs : wifiNetworkCallbackRegistered ? WIFI_DISCOVERY_WAIT_MS : 0L;
+        if (effectiveWaitMs <= 0L) {
+            return null;
+        }
+        long startNanos = System.nanoTime();
+        while (true) {
+            if (shutdown || (active != null && active.cancelled.get())) {
                 return null;
+            }
+            activeNetwork = connectivityManager.getActiveNetwork();
+            if (activeNetwork != null && isWifiNetworkUsable(activeNetwork)) {
+                return activeNetwork;
+            }
+            if (!wifiNetworkCallbackRegistered) {
+                ensureWifiNetworkCallback();
             }
             tracked = firstUsableTrackedWifiNetwork();
             if (tracked != null) {
                 return tracked;
             }
-            try {
-                Thread.sleep(WIFI_DISCOVERY_POLL_MS);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            long remainingMs = effectiveWaitMs - elapsedMs;
+            if (remainingMs <= 0L) {
                 return null;
             }
+            long pollMs = wifiNetworkCallbackRegistered ? WIFI_WAIT_CALLBACK_POLL_MS : WIFI_DISCOVERY_POLL_MS;
+            long waitSliceMs = Math.min(pollMs, remainingMs);
+            synchronized (wifiWaitLock) {
+                if (shutdown || (active != null && active.cancelled.get())) {
+                    return null;
+                }
+                try {
+                    wifiWaitLock.wait(waitSliceMs);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
         }
-        return null;
     }
 
     private Network firstUsableTrackedWifiNetwork() {
@@ -586,6 +692,7 @@ public class OkHttpDownloadExecutor {
             }
             trackedWifiNetworks.clear();
         }
+        signalWifiStateChanged();
     }
 
     public boolean cancelUnlessCommitted(String id, File destinationFile) {
@@ -608,6 +715,7 @@ public class OkHttpDownloadExecutor {
             }
             active.cancelled.set(true);
         }
+        signalWifiStateChanged();
         Call call = active.call;
         if (call != null) {
             call.cancel();
@@ -638,6 +746,7 @@ public class OkHttpDownloadExecutor {
             return false;
         }
         active.cancelled.set(true);
+        signalWifiStateChanged();
         Call call = active.call;
         if (call != null) {
             call.cancel();

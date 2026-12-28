@@ -795,6 +795,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
     private void failOkHttpBatch(DownloadBatchState batch, String error, int fileIndex) {
         synchronized (okHttpBatchHandoffLock) {
+            if (batch.isFileCancelled(fileIndex)) {
+                return;
+            }
             OkHttpBatchOwnership ownership = takeOkHttpBatchOwnership(batch);
             if (ownership == null) {
                 return;
@@ -1737,7 +1740,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         }
 
         JSObject data = call.getData();
-        boolean hasFileIndexes = data != null && data.has("fileIndexes") && !data.isNull("fileIndexes");
+        boolean hasFileIndexes = data != null && data.has("fileIndexes");
         JSArray fileIndexesArray = call.getArray("fileIndexes");
         if (hasFileIndexes && fileIndexesArray == null) {
             call.reject("Invalid fileIndexes parameter");

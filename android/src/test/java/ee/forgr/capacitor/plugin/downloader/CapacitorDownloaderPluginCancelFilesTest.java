@@ -21,9 +21,9 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -240,6 +240,27 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         List<Integer> repeat = invokeCancelFiles(batchId, new JSONArray(Arrays.asList(activeToCancel, waitingToCancel)), false);
         assertTrue(repeat.isEmpty());
 
+        DownloadBatchState activeBatch = getBatchesMap().get(batchId);
+        assertNotNull(activeBatch);
+        String cancelledChildId = DownloadBatchState.fileTaskId(batchId, activeBatch.generation, activeToCancel);
+        PluginCall cancelledChildStatusCall = Mockito.mock(PluginCall.class);
+        when(cancelledChildStatusCall.getString("id")).thenReturn(cancelledChildId);
+        plugin.checkStatus(cancelledChildStatusCall);
+        verify(cancelledChildStatusCall).reject("Download not found");
+
+        PluginCall batchStatusCall = Mockito.mock(PluginCall.class);
+        AtomicReference<JSObject> batchStatusResult = new AtomicReference<>();
+        when(batchStatusCall.getString("id")).thenReturn(batchId);
+        doAnswer((invocation) -> {
+            batchStatusResult.set(invocation.getArgument(0));
+            return null;
+        })
+            .when(batchStatusCall)
+            .resolve(any(JSObject.class));
+        plugin.checkStatus(batchStatusCall);
+        assertNotNull(batchStatusResult.get());
+        assertEquals("RUNNING", batchStatusResult.get().getString("state"));
+
         releaseActive.countDown();
         waitForCompletedEvent(batchId);
 
@@ -286,6 +307,17 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         when(badCall.getArray("fileIndexes")).thenReturn(null);
         plugin.cancelFiles(badCall);
         verify(badCall).reject("Invalid fileIndexes parameter");
+
+        // Explicit null fileIndexes also rejects instead of targeting every file.
+        PluginCall nullCall = Mockito.mock(PluginCall.class);
+        JSObject nullData = new JSObject();
+        nullData.put("id", batchId);
+        nullData.put("fileIndexes", JSONObject.NULL);
+        when(nullCall.getString("id")).thenReturn(batchId);
+        when(nullCall.getData()).thenReturn(nullData);
+        when(nullCall.getArray("fileIndexes")).thenReturn(null);
+        plugin.cancelFiles(nullCall);
+        verify(nullCall).reject("Invalid fileIndexes parameter");
 
         // Empty array and all-invalid array leave batch untouched.
         assertTrue(invokeCancelFiles(batchId, new JSONArray(), true).isEmpty());
@@ -376,6 +408,44 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         assertFalse(getBatchesMap().containsKey(batchId));
         assertTrue(completedEvents.isEmpty());
         assertTrue(failedEvents.isEmpty());
+    }
+
+    @Test(timeout = 20_000)
+    public void failOkHttpBatchIgnoresAlreadyCancelledFileUnderLock() throws Exception {
+        String batchId = "fail-cancelled-race";
+        byte[] payload = "survive".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch slotsOccupied = new CountDownLatch(2);
+        CountDownLatch releaseActive = trackLatch(new CountDownLatch(1));
+        Set<String> requestedPaths = ConcurrentHashMap.newKeySet();
+        installSlotControlledDispatcher(payload, slotsOccupied, releaseActive, requestedPaths);
+
+        String[] destinations = registerDestinations(batchId, 2);
+        startBatch(batchId, destinations);
+        assertTrue(slotsOccupied.await(10, TimeUnit.SECONDS));
+
+        DownloadBatchState batch = getBatchesMap().get(batchId);
+        assertNotNull(batch);
+
+        List<Integer> dropped = invokeCancelFiles(batchId, new JSONArray(Collections.singletonList(0)), false);
+        assertEquals(Collections.singletonList(0), dropped);
+
+        Method failOkHttpBatch = CapacitorDownloaderPlugin.class.getDeclaredMethod(
+            "failOkHttpBatch",
+            DownloadBatchState.class,
+            String.class,
+            int.class
+        );
+        failOkHttpBatch.setAccessible(true);
+        failOkHttpBatch.invoke(plugin, batch, "HTTP 404", 0);
+
+        assertTrue(getBatchesMap().containsKey(batchId));
+        assertTrue(failedEvents.isEmpty());
+
+        releaseActive.countDown();
+        waitForCompletedEvent(batchId);
+        assertTrue(failedEvents.isEmpty());
+        assertEquals(1, completedEvents.size());
+        assertTrue(destinationFile(destinations[1]).exists());
     }
 
     @Test

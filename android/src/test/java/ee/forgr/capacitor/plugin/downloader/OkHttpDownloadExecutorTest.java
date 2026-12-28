@@ -30,6 +30,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import okhttp3.HttpUrl;
@@ -755,6 +757,216 @@ public class OkHttpDownloadExecutorTest {
         assertTrue(finished.await(20, TimeUnit.SECONDS));
         assertTrue(destination.exists());
         assertArrayEquals(preexisting, java.nio.file.Files.readAllBytes(destination.toPath()));
+    }
+
+    @Test(timeout = 10_000)
+    public void throttlesIntermediateProgressToIntervalAndEmitsFinalProgress() throws Exception {
+        byte[] payload = new byte[20 * 8192];
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        long baseNs = 1_000_000_000L;
+        long stepNs = TimeUnit.MILLISECONDS.toNanos(50L);
+        long intervalNs = TimeUnit.MILLISECONDS.toNanos(OkHttpDownloadExecutor.PROGRESS_REPORT_INTERVAL_MS);
+        AtomicInteger clockReads = new AtomicInteger(0);
+        AtomicLong currentClockNs = new AtomicLong(baseNs);
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> {
+            long ts = baseNs + clockReads.incrementAndGet() * stepNs;
+            currentClockNs.set(ts);
+            return ts;
+        });
+
+        File destination = new File(tempDir, "throttled-interval.bin");
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(false);
+        List<Float> progressSamples = new ArrayList<>();
+        List<Long> sampleTimestampsNs = new ArrayList<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = throttledExecutor.beginTransfer("throttled-interval");
+        assertNotNull(reservation);
+        throttledExecutor.start(
+            reservation,
+            server.url("/throttled-interval").toString(),
+            destination,
+            new JSObject(),
+            "cellular",
+            0,
+            null,
+            (id, progress) -> {
+                progressSamples.add(progress);
+                sampleTimestampsNs.add(currentClockNs.get());
+            },
+            (id, ok, cancelled, errorMessage) -> {
+                success.set(ok);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        assertTrue(success.get());
+        assertEquals(payload.length, destination.length());
+        assertTrue("expected >= 19 clock evaluations, got " + clockReads.get(), clockReads.get() >= 19);
+
+        int intermediateCount = progressSamples.size() - 1;
+        assertEquals(1 + (clockReads.get() - 1) / 5, intermediateCount);
+
+        float previous = 0f;
+        for (int i = 0; i < intermediateCount; i++) {
+            float sample = progressSamples.get(i);
+            assertTrue("intermediate sample must be in (0, 1), got " + sample, sample > previous && sample < 1f);
+            previous = sample;
+            if (i > 0) {
+                long deltaNs = sampleTimestampsNs.get(i) - sampleTimestampsNs.get(i - 1);
+                assertTrue("expected >= 250 ms between intermediate samples, got " + deltaNs + " ns", deltaNs >= intervalNs);
+            }
+        }
+        assertEquals(1f, progressSamples.get(progressSamples.size() - 1), 0f);
+    }
+
+    @Test(timeout = 10_000)
+    public void alwaysEmitsFinalProgressWhenIntermediateUpdatesAreWithinThrottleWindow() throws Exception {
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> 5_000_000_000L);
+
+        byte[] largePayload = new byte[100 * 8192];
+        server.enqueue(
+            new MockResponse()
+                .setBody(new okio.Buffer().write(largePayload))
+                .addHeader("Content-Length", String.valueOf(largePayload.length))
+        );
+        List<Float> largeSamples = downloadAndCollectProgress(
+            throttledExecutor,
+            "frozen-large",
+            "/frozen-large",
+            new File(tempDir, "frozen-large.bin"),
+            largePayload.length
+        );
+        assertEquals(2, largeSamples.size());
+        assertTrue(largeSamples.get(0) > 0f && largeSamples.get(0) < 1f);
+        assertEquals(1f, largeSamples.get(1), 0f);
+
+        byte[] smallPayload = new byte[4096];
+        server.enqueue(
+            new MockResponse()
+                .setBody(new okio.Buffer().write(smallPayload))
+                .addHeader("Content-Length", String.valueOf(smallPayload.length))
+        );
+        List<Float> smallSamples = downloadAndCollectProgress(
+            throttledExecutor,
+            "frozen-small",
+            "/frozen-small",
+            new File(tempDir, "frozen-small.bin"),
+            smallPayload.length
+        );
+        assertEquals(Collections.singletonList(1f), smallSamples);
+    }
+
+    @Test(timeout = 10_000)
+    public void respectsExact250MsBoundaryWithNegativeMonotonicClock() throws Exception {
+        long startNs = TimeUnit.MILLISECONDS.toNanos(-500L);
+        long[] timestampsNs = new long[] {
+            startNs,
+            startNs + TimeUnit.MILLISECONDS.toNanos(249L),
+            startNs + TimeUnit.MILLISECONDS.toNanos(250L)
+        };
+        AtomicInteger clockIndex = new AtomicInteger(0);
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> {
+            int index = clockIndex.getAndIncrement();
+            return index < timestampsNs.length ? timestampsNs[index] : timestampsNs[timestampsNs.length - 1];
+        });
+
+        byte[] payload = new byte[10 * 8192];
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        List<Float> samples = downloadAndCollectProgress(
+            throttledExecutor,
+            "negative-clock-boundary",
+            "/negative-clock-boundary",
+            new File(tempDir, "negative-clock-boundary.bin"),
+            payload.length
+        );
+        assertEquals(3, samples.size());
+        assertTrue(samples.get(0) > 0f && samples.get(0) < samples.get(1) && samples.get(1) < 1f);
+        assertEquals(1f, samples.get(2), 0f);
+    }
+
+    @Test(timeout = 10_000)
+    public void throttlesProgressIndependentlyPerFile() throws Exception {
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> 1_000_000_000L);
+
+        byte[] payload = new byte[10 * 8192];
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        List<Float> samplesA = downloadAndCollectProgress(
+            throttledExecutor,
+            "file-a",
+            "/file-a",
+            new File(tempDir, "file-a.bin"),
+            payload.length
+        );
+        List<Float> samplesB = downloadAndCollectProgress(
+            throttledExecutor,
+            "file-b",
+            "/file-b",
+            new File(tempDir, "file-b.bin"),
+            payload.length
+        );
+
+        assertEquals(2, samplesA.size());
+        assertTrue(samplesA.get(0) > 0f && samplesA.get(0) < 1f);
+        assertEquals(1f, samplesA.get(1), 0f);
+        assertEquals(2, samplesB.size());
+        assertTrue(samplesB.get(0) > 0f && samplesB.get(0) < 1f);
+        assertEquals(1f, samplesB.get(1), 0f);
+    }
+
+    private List<Float> downloadAndCollectProgress(
+        OkHttpDownloadExecutor targetExecutor,
+        String taskId,
+        String path,
+        File destination,
+        int expectedLength
+    ) throws Exception {
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(false);
+        List<Float> samples = new ArrayList<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = targetExecutor.beginTransfer(taskId);
+        assertNotNull(reservation);
+        targetExecutor.start(
+            reservation,
+            server.url(path).toString(),
+            destination,
+            new JSObject(),
+            "cellular",
+            0,
+            null,
+            (id, progress) -> samples.add(progress),
+            (id, ok, cancelled, errorMessage) -> {
+                success.set(ok);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        assertTrue(success.get());
+        assertEquals(expectedLength, destination.length());
+        return samples;
     }
 
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {

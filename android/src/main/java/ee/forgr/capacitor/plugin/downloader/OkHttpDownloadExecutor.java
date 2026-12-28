@@ -246,8 +246,7 @@ public class OkHttpDownloadExecutor {
                         if (url.regionMatches(true, 0, "https:", 0, 6) && !response.request().url().isHttps()) {
                             active.state = State.ERROR;
                             active.errorMessage = "HTTPS to HTTP redirect is not allowed";
-                            tempFile.delete();
-                            active.tempFile = null;
+                            cleanupTempFile(active, tempFile);
                             completionListener.onFinished(id, false, false, active.errorMessage);
                             return;
                         }
@@ -256,8 +255,7 @@ public class OkHttpDownloadExecutor {
                         if (code == 206) {
                             active.state = State.ERROR;
                             active.errorMessage = "Partial content (HTTP 206) is not supported";
-                            tempFile.delete();
-                            active.tempFile = null;
+                            cleanupTempFile(active, tempFile);
                             completionListener.onFinished(id, false, false, active.errorMessage);
                             return;
                         }
@@ -268,8 +266,7 @@ public class OkHttpDownloadExecutor {
                             } else {
                                 active.state = State.ERROR;
                                 active.errorMessage = "HTTP " + code;
-                                tempFile.delete();
-                                active.tempFile = null;
+                                cleanupTempFile(active, tempFile);
                                 completionListener.onFinished(id, false, false, active.errorMessage);
                                 return;
                             }
@@ -280,8 +277,7 @@ public class OkHttpDownloadExecutor {
                             if (body == null) {
                                 active.state = State.ERROR;
                                 active.errorMessage = "Empty response body";
-                                tempFile.delete();
-                                active.tempFile = null;
+                                cleanupTempFile(active, tempFile);
                                 completionListener.onFinished(id, false, false, active.errorMessage);
                                 return;
                             }
@@ -326,10 +322,7 @@ public class OkHttpDownloadExecutor {
                     }
 
                     if (shouldRetryHttpStatus) {
-                        if (tempFile != null && tempFile.exists()) {
-                            tempFile.delete();
-                        }
-                        active.tempFile = null;
+                        cleanupTempFile(active, tempFile);
                         active.call = null;
                         if (active.cancelled.get()) {
                             active.state = State.CANCELLED;
@@ -344,10 +337,7 @@ public class OkHttpDownloadExecutor {
                         continue attemptLoop;
                     }
                 } catch (IOException e) {
-                    if (tempFile != null && tempFile.exists()) {
-                        tempFile.delete();
-                    }
-                    active.tempFile = null;
+                    cleanupTempFile(active, tempFile);
                     active.call = null;
                     if (active.cancelled.get()) {
                         active.state = State.CANCELLED;
@@ -435,6 +425,14 @@ public class OkHttpDownloadExecutor {
             toDelete.delete();
         }
         completionListener.onFinished(id, false, true, null);
+    }
+
+    private static void cleanupTempFile(ActiveDownload active, File tempFile) {
+        if (tempFile != null && tempFile.exists() && !tempFile.delete()) {
+            active.tempFile = tempFile;
+        } else {
+            active.tempFile = null;
+        }
     }
 
     static void ensureDestinationParentDirectory(File destinationFile) throws IOException {

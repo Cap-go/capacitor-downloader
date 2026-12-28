@@ -1073,6 +1073,7 @@ public class OkHttpDownloadExecutorTest {
             allowSleepToProceed.await(5, TimeUnit.SECONDS);
         });
         File testDir = Files.createTempDirectory(tempDir.toPath(), "cancel-backoff-").toFile();
+        Thread worker = null;
         try {
             server.enqueue(new MockResponse().setResponseCode(503));
             server.enqueue(
@@ -1087,7 +1088,7 @@ public class OkHttpDownloadExecutorTest {
             OkHttpDownloadExecutor.ActiveDownload reservation = fastExecutor.beginTransfer(taskId);
             assertNotNull(reservation);
 
-            Thread worker = new Thread(() ->
+            worker = new Thread(() ->
                 fastExecutor.start(
                     reservation,
                     server.url("/cancel-backoff").toString(),
@@ -1111,6 +1112,8 @@ public class OkHttpDownloadExecutorTest {
             allowSleepToProceed.countDown();
 
             assertTrue(finished.await(5, TimeUnit.SECONDS));
+            worker.join(5_000L);
+            assertFalse("worker thread should have terminated", worker.isAlive());
             assertFalse(success.get());
             assertTrue(cancelled.get());
             assertEquals(1, server.getRequestCount());
@@ -1118,6 +1121,9 @@ public class OkHttpDownloadExecutorTest {
             assertEquals(4, fastExecutor.availableTransferSlots());
         } finally {
             allowSleepToProceed.countDown();
+            if (worker != null) {
+                worker.join(5_000L);
+            }
             deleteRecursively(testDir);
         }
     }

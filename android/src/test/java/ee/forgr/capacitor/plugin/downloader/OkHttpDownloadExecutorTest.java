@@ -3666,6 +3666,88 @@ public class OkHttpDownloadExecutorTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    public void anyNetworkInitialOfflineFreeWaitAppliesOnlyOnce() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger(0);
+        AtomicReference<Network> activeNetwork = new AtomicReference<>(null);
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    attempts.incrementAndGet();
+                    activeNetwork.set(null);
+                    return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
+                }
+            }
+        );
+
+        Context netContext = Mockito.mock(Context.class);
+        ConnectivityManager cm = Mockito.mock(ConnectivityManager.class);
+        Network cellular = Mockito.mock(Network.class);
+        NetworkCapabilities caps = Mockito.mock(NetworkCapabilities.class);
+        when(netContext.getApplicationContext()).thenReturn(netContext);
+        when(netContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm);
+        when(cm.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+        when(cm.getNetworkCapabilities(cellular)).thenReturn(caps);
+        when(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+        OkHttpDownloadExecutor netExecutor = new OkHttpDownloadExecutor(netContext);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            CountDownLatch finished = new CountDownLatch(1);
+            AtomicBoolean okFlag = new AtomicBoolean(true);
+            AtomicReference<String> error = new AtomicReference<>();
+            OkHttpDownloadExecutor.ActiveDownload res = netExecutor.beginTransfer("offline-free-once");
+            assertNotNull(res);
+            netExecutor.start(
+                res,
+                server.url("/offline-free-once").toString(),
+                new File(tempDir, "offline-free-once.bin"),
+                new JSObject(),
+                "cellular",
+                1,
+                5_000L,
+                null,
+                (id, progress) -> {},
+                (id, ok, cancelled, errorMessage) -> {
+                    okFlag.set(ok);
+                    error.set(errorMessage);
+                    finished.countDown();
+                },
+                pool
+            );
+
+            // Attempt 0 failed offline and parked using the single free offline wait.
+            assertEquals(1, attempts.get());
+            assertEquals(1, netExecutor.parkedTransferCount());
+            assertEquals(1, finished.getCount());
+
+            // Attempt 1 fails offline, consumes the 1 retry, and parks again.
+            activeNetwork.set(cellular);
+            long secondParkDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while ((attempts.get() < 2 || netExecutor.parkedTransferCount() != 1) && System.nanoTime() < secondParkDeadline) {
+                Thread.sleep(20L);
+            }
+            assertEquals(2, attempts.get());
+            assertEquals(1, netExecutor.parkedTransferCount());
+            assertEquals(1, finished.getCount());
+
+            // Attempt 2 fails offline with 0 retries left and no second free wait: must fail promptly.
+            activeNetwork.set(cellular);
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+            assertFalse(okFlag.get());
+            assertNotNull(error.get());
+            assertEquals(3, server.getRequestCount());
+            assertEquals(0, netExecutor.parkedTransferCount());
+            assertFalse(netExecutor.hasActiveSharedNetworkPollForTests());
+            awaitAllTransferSlotsAvailable(netExecutor);
+        } finally {
+            netExecutor.shutdown();
+            pool.shutdownNow();
+        }
+    }
+
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {
         server.setDispatcher(
             new Dispatcher() {

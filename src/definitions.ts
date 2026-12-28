@@ -210,8 +210,9 @@ export interface DownloadOptions {
    * available, keeping local/loopback servers reachable offline. To retry connection errors against a purely
    * local/offline server without waiting for external internet, set `networkWaitTimeoutMs: 0`.
    *
-   * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
-   * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
+   * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to disable network waiting
+   * (`'wifi-only'` fails immediately when Wi-Fi is unavailable; default/`'cellular'` still retries connection errors
+   * with backoff without waiting for an internet network). Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
    * threads. Ignored when `retries` is `0`, and ignored on Android DownloadManager, iOS (where URLSession waits
    * natively), and Web.
    *
@@ -377,8 +378,9 @@ export interface DownloadBatchOptions {
    * is available, keeping local/loopback servers reachable offline. To retry connection errors against a purely
    * local/offline server without waiting for external internet, set `networkWaitTimeoutMs: 0`.
    *
-   * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
-   * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
+   * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to disable network waiting
+   * (`'wifi-only'` fails immediately when Wi-Fi is unavailable; default/`'cellular'` still retries connection errors
+   * with backoff without waiting for an internet network). Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
    * threads. Ignored when `retries` is `0`, and ignored on Android DownloadManager, iOS (where URLSession waits
    * natively), and Web.
    *

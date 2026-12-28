@@ -310,8 +310,15 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             file1.delete();
             file2.delete();
 
+            DownloadCompletedNotificationStore completedStore = Mockito.spy(new DownloadCompletedNotificationStore(context));
+            DownloadFailedNotificationStore failedStore = Mockito.spy(new DownloadFailedNotificationStore(context));
+            setField(plugin, "completedNotificationStore", completedStore);
+            setField(plugin, "failedNotificationStore", failedStore);
+
             PluginCall call = buildBatchCallWithUrlsAndDestinations("continue-http-batch", urls, destinations, "okhttp", "progress");
             when(call.getBoolean("continueOnHttpError")).thenReturn(true);
+            when(call.getString("downloadCompletedNotificationText")).thenReturn("All done");
+            when(call.getString("downloadFailedNotificationText")).thenReturn("Partial failure");
 
             plugin.download(call);
             verify(call, timeout(5000)).resolve(any());
@@ -331,6 +338,10 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             assertEquals("continue-http-batch", completedEvents.get(0).data.getString("id"));
             assertEquals(1, completedEvents.get(0).data.getInt("failedCount"));
             assertTrue(hasProgressAtOne(plugin.eventsNamed("downloadProgress")));
+
+            verify(completedStore, never()).takeText(Mockito.eq("continue-http-batch"), Mockito.anyLong());
+            verify(completedStore).remove(Mockito.eq("continue-http-batch"), Mockito.anyLong());
+            verify(failedStore).takeText(Mockito.eq("continue-http-batch"), Mockito.anyLong());
 
             assertTrue(file0.exists());
             assertFalse(file1.exists());
@@ -731,14 +742,24 @@ public class CapacitorDownloaderPluginBatchEntryTest {
 
     @Test(timeout = 15_000)
     public void okHttpBatchQueuedFilesPreserveWifiWaitBudgetUntilDispatched() throws Exception {
-        AtomicInteger dispatchedRequests = new AtomicInteger(0);
+        java.util.concurrent.CountDownLatch fourInitialRequestsArrived = new java.util.concurrent.CountDownLatch(4);
+        java.util.concurrent.CountDownLatch releaseInitialResponses = new java.util.concurrent.CountDownLatch(1);
+        java.util.Set<String> seenInitial = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
         MockWebServer server = new MockWebServer();
         server.setDispatcher(
             new Dispatcher() {
                 @Override
                 public MockResponse dispatch(RecordedRequest request) {
-                    dispatchedRequests.incrementAndGet();
-                    byte[] body = ("queued-" + request.getPath()).getBytes(StandardCharsets.UTF_8);
+                    String path = request.getPath();
+                    if (path != null && !"/q4".equals(path) && seenInitial.add(path)) {
+                        fourInitialRequestsArrived.countDown();
+                        try {
+                            releaseInitialResponses.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    byte[] body = ("queued-" + path).getBytes(StandardCharsets.UTF_8);
                     return new MockResponse()
                         .setBody(new okio.Buffer().write(body))
                         .addHeader("Content-Length", String.valueOf(body.length));
@@ -812,12 +833,16 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             Thread.sleep(300L);
             activeNetwork.set(wifi1);
 
-            // Once all four initial requests have hit the server, drop back to cellular before file 4 starts.
-            waitForEvents(() -> dispatchedRequests.get() >= 4);
+            // Hold /q0../q3 responses so file 4 cannot dispatch until Wi-Fi is dropped back to cellular.
+            assertTrue(fourInitialRequestsArrived.await(5, TimeUnit.SECONDS));
             activeNetwork.set(cellular);
+            releaseInitialResponses.countDown();
+
+            waitForEvents(() -> executorRef.parkedTransferCount() == 1);
             // Wait 450ms: if file 4 had burned the initial 300ms wait while queued, 300 + 450 = 750ms > 600ms.
             Thread.sleep(450L);
             assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
+            assertEquals(1, executorRef.parkedTransferCount());
             activeNetwork.set(wifi2);
 
             waitForEvents(() -> !plugin.eventsNamed("downloadCompleted").isEmpty());
@@ -828,6 +853,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
                 f.delete();
             }
         } finally {
+            releaseInitialResponses.countDown();
             if (wifiExecutor != null) {
                 wifiExecutor.shutdown();
             }
@@ -838,13 +864,25 @@ public class CapacitorDownloaderPluginBatchEntryTest {
     @Test(timeout = 20_000)
     public void okHttpBatchMidTransferWifiDropRecoversAndCompletes() throws Exception {
         AtomicInteger f1Attempts = new AtomicInteger(0);
+        java.util.concurrent.CountDownLatch allInitialArrived = new java.util.concurrent.CountDownLatch(3);
+        java.util.concurrent.CountDownLatch dropReady = new java.util.concurrent.CountDownLatch(1);
+        java.util.Set<String> seenInitial = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
         MockWebServer server = new MockWebServer();
         server.setDispatcher(
             new Dispatcher() {
                 @Override
                 public MockResponse dispatch(RecordedRequest request) {
-                    byte[] body = ("data-" + request.getPath()).getBytes(StandardCharsets.UTF_8);
-                    if ("/m1".equals(request.getPath()) && f1Attempts.getAndIncrement() == 0) {
+                    String path = request.getPath();
+                    if (path != null && seenInitial.add(path)) {
+                        allInitialArrived.countDown();
+                    }
+                    byte[] body = ("data-" + path).getBytes(StandardCharsets.UTF_8);
+                    if ("/m1".equals(path) && f1Attempts.getAndIncrement() == 0) {
+                        try {
+                            dropReady.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
                         return new MockResponse()
                             .setBody(new okio.Buffer().write(body))
                             .addHeader("Content-Length", String.valueOf(body.length))
@@ -869,7 +907,6 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             NetworkCapabilities wifi2Caps = Mockito.mock(NetworkCapabilities.class);
             AtomicReference<Network> activeNetwork = new AtomicReference<>(wifi1);
             java.util.concurrent.atomic.AtomicBoolean wifi1Usable = new java.util.concurrent.atomic.AtomicBoolean(true);
-            java.util.concurrent.atomic.AtomicBoolean droppedOnce = new java.util.concurrent.atomic.AtomicBoolean(false);
 
             when(mockedContext.getApplicationContext()).thenReturn(mockedContext);
             when(mockedContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
@@ -913,11 +950,10 @@ public class CapacitorDownloaderPluginBatchEntryTest {
 
             plugin.download(call);
             verify(call, timeout(5000)).resolve(any());
-            waitForEvents(() -> f1Attempts.get() >= 1);
-            if (droppedOnce.compareAndSet(false, true)) {
-                wifi1Usable.set(false);
-                activeNetwork.set(cellular);
-            }
+            assertTrue(allInitialArrived.await(5, TimeUnit.SECONDS));
+            wifi1Usable.set(false);
+            activeNetwork.set(cellular);
+            dropReady.countDown();
             assertEquals(1, OkHttpDownloadForegroundService.peekLastKnownActiveDownloadsForTests());
 
             Thread restorer = new Thread(() -> {
@@ -944,6 +980,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             f1.delete();
             f2.delete();
         } finally {
+            dropReady.countDown();
             if (wifiExecutor != null) {
                 wifiExecutor.shutdown();
             }
@@ -954,13 +991,25 @@ public class CapacitorDownloaderPluginBatchEntryTest {
     @Test(timeout = 20_000)
     public void okHttpBatchMidTransferCellularDropRecoversAndCompletes() throws Exception {
         AtomicInteger f1Attempts = new AtomicInteger(0);
+        java.util.concurrent.CountDownLatch allInitialArrived = new java.util.concurrent.CountDownLatch(3);
+        java.util.concurrent.CountDownLatch dropReady = new java.util.concurrent.CountDownLatch(1);
+        java.util.Set<String> seenInitial = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
         MockWebServer server = new MockWebServer();
         server.setDispatcher(
             new Dispatcher() {
                 @Override
                 public MockResponse dispatch(RecordedRequest request) {
-                    byte[] body = ("data-" + request.getPath()).getBytes(StandardCharsets.UTF_8);
-                    if ("/c1".equals(request.getPath()) && f1Attempts.getAndIncrement() == 0) {
+                    String path = request.getPath();
+                    if (path != null && seenInitial.add(path)) {
+                        allInitialArrived.countDown();
+                    }
+                    byte[] body = ("data-" + path).getBytes(StandardCharsets.UTF_8);
+                    if ("/c1".equals(path) && f1Attempts.getAndIncrement() == 0) {
+                        try {
+                            dropReady.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
                         return new MockResponse()
                             .setBody(new okio.Buffer().write(body))
                             .addHeader("Content-Length", String.valueOf(body.length))
@@ -983,7 +1032,6 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             NetworkCapabilities cellular2Caps = Mockito.mock(NetworkCapabilities.class);
             AtomicReference<Network> activeNetwork = new AtomicReference<>(cellular1);
             java.util.concurrent.atomic.AtomicBoolean cellular1Usable = new java.util.concurrent.atomic.AtomicBoolean(true);
-            java.util.concurrent.atomic.AtomicBoolean droppedOnce = new java.util.concurrent.atomic.AtomicBoolean(false);
 
             when(mockedContext.getApplicationContext()).thenReturn(mockedContext);
             when(mockedContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
@@ -1020,25 +1068,17 @@ public class CapacitorDownloaderPluginBatchEntryTest {
 
             plugin.download(call);
             verify(call, timeout(5000)).resolve(any());
-            waitForEvents(() -> f1Attempts.get() >= 1);
-            if (droppedOnce.compareAndSet(false, true)) {
-                cellular1Usable.set(false);
-                activeNetwork.set(null);
-            }
+            assertTrue(allInitialArrived.await(5, TimeUnit.SECONDS));
+            cellular1Usable.set(false);
+            activeNetwork.set(null);
+            dropReady.countDown();
+
+            final OkHttpDownloadExecutor executorRef = netExecutor;
+            waitForEvents(() -> executorRef.parkedTransferCount() == 1);
             assertEquals(1, OkHttpDownloadForegroundService.peekLastKnownActiveDownloadsForTests());
 
-            Thread restorer = new Thread(() -> {
-                try {
-                    Thread.sleep(5_200L);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-                activeNetwork.set(cellular2);
-            });
-            restorer.start();
-
+            activeNetwork.set(cellular2);
             waitForEvents(15_000L, () -> !plugin.eventsNamed("downloadCompleted").isEmpty());
-            restorer.join(2_000L);
 
             assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
             assertEquals(1, plugin.eventsNamed("downloadCompleted").size());
@@ -1051,6 +1091,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             f1.delete();
             f2.delete();
         } finally {
+            dropReady.countDown();
             if (netExecutor != null) {
                 netExecutor.shutdown();
             }
@@ -1109,41 +1150,192 @@ public class CapacitorDownloaderPluginBatchEntryTest {
 
     @Test
     public void okHttpBatchParsesRealJsonOptionsAndRejectsInvalidValues() throws Exception {
-        // Valid integer timeout and boolean flag in JSObject.
-        PluginCall validCall = buildJsonBatchCall("json-valid", "{\"networkWaitTimeoutMs\": 12000, \"continueOnHttpError\": true}");
-        plugin.download(validCall);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        verify(validCall, timeout(5000)).resolve(any());
-        @SuppressWarnings("unchecked")
-        Map<String, DownloadBatchState> batches = (Map<String, DownloadBatchState>) getField(plugin, "batches").get(plugin);
-        assertTrue(batches.get("json-valid").continueOnHttpError);
+        ExecutorService originalPool = (ExecutorService) getField(plugin, "okHttpTransferExecutor").get(plugin);
+        ExecutorService pausedPool = Mockito.mock(ExecutorService.class);
+        setField(plugin, "okHttpTransferExecutor", pausedPool);
+        try {
+            // Valid integer timeout and boolean flag in JSObject.
+            PluginCall validCall = buildJsonBatchCall("json-valid", "{\"networkWaitTimeoutMs\": 12000, \"continueOnHttpError\": true}");
+            plugin.download(validCall);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(validCall, timeout(5000)).resolve(any());
+            @SuppressWarnings("unchecked")
+            Map<String, DownloadBatchState> batches = (Map<String, DownloadBatchState>) getField(plugin, "batches").get(plugin);
+            assertNotNull(batches.get("json-valid"));
+            assertTrue(batches.get("json-valid").continueOnHttpError);
 
-        // Oversized timeout caps cleanly at 600000ms without rejecting.
-        PluginCall oversizedCall = buildJsonBatchCall("json-oversized", "{\"networkWaitTimeoutMs\": 9999999999999}");
-        plugin.download(oversizedCall);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        verify(oversizedCall, timeout(5000)).resolve(any());
+            // Oversized timeout caps cleanly at 1800000ms (30 minutes) without rejecting.
+            PluginCall oversizedCall = buildJsonBatchCall("json-oversized", "{\"networkWaitTimeoutMs\": 9999999999999}");
+            plugin.download(oversizedCall);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(oversizedCall, timeout(5000)).resolve(any());
+            @SuppressWarnings("unchecked")
+            Map<String, ?> okHttpBatches = (Map<String, ?>) getField(plugin, "okHttpBatches").get(plugin);
+            Object ownership = okHttpBatches.get("json-oversized");
+            assertNotNull(ownership);
+            assertEquals(1_800_000L, getField(ownership, "networkWaitTimeoutMs").getLong(ownership));
 
-        // Negative fractional number must be rejected (not truncated to 0).
-        PluginCall negFractionCall = buildJsonBatchCall("json-neg-fraction", "{\"networkWaitTimeoutMs\": -0.5}");
-        plugin.download(negFractionCall);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        verify(negFractionCall, timeout(5000)).reject(Mockito.eq("networkWaitTimeoutMs must be >= 0"), any(IllegalArgumentException.class));
+            // Stop paused batches so no state leaks across assertions.
+            for (String id : new String[] { "json-valid", "json-oversized" }) {
+                PluginCall stopCall = Mockito.mock(PluginCall.class);
+                when(stopCall.getString("id")).thenReturn(id);
+                plugin.stop(stopCall);
+                verify(stopCall, timeout(2000)).resolve(any());
+            }
 
-        // Non-numeric timeout must be rejected.
-        PluginCall nonNumericCall = buildJsonBatchCall("json-non-numeric", "{\"networkWaitTimeoutMs\": \"fast\"}");
-        plugin.download(nonNumericCall);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        verify(nonNumericCall, timeout(5000)).reject(
-            Mockito.eq("networkWaitTimeoutMs must be a number"),
-            any(IllegalArgumentException.class)
+            // Negative fractional number must be rejected (not truncated to 0).
+            PluginCall negFractionCall = buildJsonBatchCall("json-neg-fraction", "{\"networkWaitTimeoutMs\": -0.5}");
+            plugin.download(negFractionCall);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(negFractionCall, timeout(5000)).reject(
+                Mockito.eq("networkWaitTimeoutMs must be >= 0"),
+                any(IllegalArgumentException.class)
+            );
+
+            // Non-numeric timeout must be rejected.
+            PluginCall nonNumericCall = buildJsonBatchCall("json-non-numeric", "{\"networkWaitTimeoutMs\": \"fast\"}");
+            plugin.download(nonNumericCall);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(nonNumericCall, timeout(5000)).reject(
+                Mockito.eq("networkWaitTimeoutMs must be a number"),
+                any(IllegalArgumentException.class)
+            );
+
+            // Non-boolean continueOnHttpError must be rejected.
+            PluginCall badBoolCall = buildJsonBatchCall("json-bad-bool", "{\"continueOnHttpError\": \"yes\"}");
+            plugin.download(badBoolCall);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(badBoolCall, timeout(5000)).reject(
+                Mockito.eq("continueOnHttpError must be a boolean"),
+                any(IllegalArgumentException.class)
+            );
+        } finally {
+            setField(plugin, "okHttpTransferExecutor", originalPool);
+        }
+    }
+
+    @Test(timeout = 15_000)
+    public void okHttpBatchContinueOnHttpErrorRejectsHttp206AsBatchFailure() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    if ("/partial".equals(request.getPath())) {
+                        return new MockResponse().setResponseCode(206).setBody("part").addHeader("Content-Range", "bytes 0-3/10");
+                    }
+                    return new MockResponse().setResponseCode(200).setBody("ok");
+                }
+            }
         );
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        try {
+            PluginCall call = buildBatchCallWithUrlsAndDestinations(
+                "http-206-batch",
+                new String[] { server.url("/partial").toString(), server.url("/ok").toString() },
+                new String[] { "files/p206-0.bin", "files/p206-1.bin" },
+                "okhttp",
+                "progress"
+            );
+            when(call.getBoolean("continueOnHttpError")).thenReturn(true);
 
-        // Non-boolean continueOnHttpError must be rejected.
-        PluginCall badBoolCall = buildJsonBatchCall("json-bad-bool", "{\"continueOnHttpError\": \"yes\"}");
-        plugin.download(badBoolCall);
-        Shadows.shadowOf(Looper.getMainLooper()).idle();
-        verify(badBoolCall, timeout(5000)).reject(Mockito.eq("continueOnHttpError must be a boolean"), any(IllegalArgumentException.class));
+            plugin.download(call);
+            verify(call, timeout(5000)).resolve(any());
+            waitForEvents(() -> !plugin.eventsNamed("downloadFailed").isEmpty());
+
+            assertTrue(plugin.eventsNamed("downloadFileFailed").isEmpty());
+            assertTrue(plugin.eventsNamed("downloadCompleted").isEmpty());
+            assertEquals(1, plugin.eventsNamed("downloadFailed").size());
+            assertTrue(plugin.eventsNamed("downloadFailed").get(0).data.getString("error").contains("206"));
+            assertEquals(0, OkHttpDownloadForegroundService.peekLastKnownActiveDownloadsForTests());
+            new File(context.getFilesDir(), "p206-0.bin").delete();
+            new File(context.getFilesDir(), "p206-1.bin").delete();
+        } finally {
+            server.shutdown();
+        }
+    }
+
+    @Test(timeout = 15_000)
+    public void stoppingIndividualOkHttpBatchChildSettlesBatchWhenRemainingFilesComplete() throws Exception {
+        java.util.concurrent.CountDownLatch file0AtServer = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch file1Release = new java.util.concurrent.CountDownLatch(1);
+        MockWebServer server = new MockWebServer();
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    if ("/c0".equals(request.getPath())) {
+                        file0AtServer.countDown();
+                        try {
+                            file1Release.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return new MockResponse().setResponseCode(200).setBody("zero");
+                    }
+                    try {
+                        file1Release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new MockResponse().setResponseCode(200).setBody("one");
+                }
+            }
+        );
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        try {
+            DownloadCompletedNotificationStore completedStore = Mockito.spy(new DownloadCompletedNotificationStore(context));
+            DownloadFailedNotificationStore failedStore = Mockito.spy(new DownloadFailedNotificationStore(context));
+            setField(plugin, "completedNotificationStore", completedStore);
+            setField(plugin, "failedNotificationStore", failedStore);
+
+            PluginCall call = buildBatchCallWithUrlsAndDestinations(
+                "stop-settle-batch",
+                new String[] { server.url("/c0").toString(), server.url("/c1").toString() },
+                new String[] { "files/settle-0.bin", "files/settle-1.bin" },
+                "okhttp",
+                "progress"
+            );
+            when(call.getString("downloadCompletedNotificationText")).thenReturn("All done");
+            when(call.getString("downloadFailedNotificationText")).thenReturn("Child stopped");
+
+            plugin.download(call);
+            verify(call, timeout(5000)).resolve(any());
+            assertTrue(file0AtServer.await(5, TimeUnit.SECONDS));
+
+            @SuppressWarnings("unchecked")
+            Map<String, DownloadBatchState> batches = (Map<String, DownloadBatchState>) getField(plugin, "batches").get(plugin);
+            @SuppressWarnings("unchecked")
+            Map<String, ?> okHttpBatches = (Map<String, ?>) getField(plugin, "okHttpBatches").get(plugin);
+            DownloadBatchState batch = batches.get("stop-settle-batch");
+            assertNotNull(batch);
+            String child0 = DownloadBatchState.fileTaskId("stop-settle-batch", batch.generation, 0);
+
+            PluginCall stopChildCall = Mockito.mock(PluginCall.class);
+            when(stopChildCall.getString("id")).thenReturn(child0);
+            plugin.stop(stopChildCall);
+            verify(stopChildCall, timeout(2000)).resolve(any());
+
+            file1Release.countDown();
+            waitForEvents(() -> !plugin.eventsNamed("downloadCompleted").isEmpty());
+
+            List<RecordedEvent> completedEvents = plugin.eventsNamed("downloadCompleted");
+            assertEquals(1, completedEvents.size());
+            assertEquals(1, completedEvents.get(0).data.getInt("failedCount"));
+            assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
+            assertFalse(batches.containsKey("stop-settle-batch"));
+            assertFalse(okHttpBatches.containsKey("stop-settle-batch"));
+            verify(completedStore, never()).takeText(Mockito.eq("stop-settle-batch"), Mockito.anyLong());
+            verify(completedStore).remove(Mockito.eq("stop-settle-batch"), Mockito.anyLong());
+            verify(failedStore).takeText(Mockito.eq("stop-settle-batch"), Mockito.anyLong());
+            assertEquals(0, OkHttpDownloadForegroundService.peekLastKnownActiveDownloadsForTests());
+
+            new File(context.getFilesDir(), "settle-0.bin").delete();
+            new File(context.getFilesDir(), "settle-1.bin").delete();
+        } finally {
+            file1Release.countDown();
+            server.shutdown();
+        }
     }
 
     @Test

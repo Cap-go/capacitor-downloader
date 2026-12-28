@@ -195,7 +195,8 @@ export interface DownloadOptions {
    * 5 seconds times the attempt number (5 s, then 10 s, then 15 s, and so on). Progress for the file resets to 0.
    * On Android OkHttp when `retries > 0`, the transfer waits for any allowed network (any internet connection for
    * default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) up to `networkWaitTimeoutMs` before failing instead
-   * of failing immediately when connectivity is unavailable or drops.
+   * of failing immediately when connectivity is unavailable or drops. For default/`'cellular'` downloads, waiting starts
+   * after a connection failure when no internet network is available, so local/loopback servers stay reachable offline.
    * HTTP errors, cancellation, and file-system errors are not retried. Android DownloadManager and Web ignore this option.
    *
    * @default 0
@@ -205,7 +206,8 @@ export interface DownloadOptions {
   /**
    * Maximum total time in milliseconds per file across attempts to wait for an allowed network (any internet connection
    * for default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) when `retries` is greater than `0` on Android
-   * OkHttp downloads.
+   * OkHttp downloads. For default/`'cellular'`, waiting starts after a connection failure when no internet network is
+   * available, keeping local/loopback servers reachable offline.
    *
    * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
    * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
@@ -359,7 +361,9 @@ export interface DownloadBatchOptions {
    * error rules. While one file retries, the batch continues and other files are unaffected. On Android OkHttp when
    * `retries > 0`, transfers wait for any allowed network (any internet connection for default/`'cellular'`, or Wi-Fi
    * when `network` is `'wifi-only'`) up to `networkWaitTimeoutMs` before failing instead of failing immediately when
-   * connectivity is unavailable or drops. Android DownloadManager batches ignore this option.
+   * connectivity is unavailable or drops. For default/`'cellular'`, waiting starts after a connection failure when no
+   * internet network is available, so local/loopback servers stay reachable offline. Android DownloadManager batches
+   * ignore this option.
    *
    * @default 0
    * @since 8.9.0
@@ -368,7 +372,8 @@ export interface DownloadBatchOptions {
   /**
    * Maximum total time in milliseconds per file across attempts to wait for an allowed network (any internet connection
    * for default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) when `retries` is greater than `0` on Android
-   * OkHttp batch downloads.
+   * OkHttp batch downloads. For default/`'cellular'`, waiting starts after a connection failure when no internet network
+   * is available, keeping local/loopback servers reachable offline.
    *
    * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
    * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
@@ -383,10 +388,11 @@ export interface DownloadBatchOptions {
    *
    * Instead, the failed file is reported through a `downloadFileFailed` event and the batch continues downloading the
    * remaining files. When all files have finished, `downloadCompleted` fires with `failedCount` set to the number of
-   * HTTP-failed files. If every file fails with an HTTP error, completion notifications are skipped and
-   * `downloadFailedNotificationText` is shown instead when configured. Non-HTTP errors (such as connection failures
-   * after retries, network wait timeouts, or filesystem errors) still fail the batch with `downloadFailed`. Defaults
-   * to `false` to preserve existing fail-fast behavior. Ignored on Android DownloadManager batches, iOS, and Web.
+   * HTTP-failed files. If any file fails (`failedCount > 0`), completion notifications are skipped and
+   * `downloadFailedNotificationText` is shown instead when configured. Non-HTTP errors (including HTTP 206 partial
+   * content rejections, connection failures after retries, network wait timeouts, or filesystem errors) still fail the
+   * batch with `downloadFailed`. Defaults to `false` to preserve existing fail-fast behavior. Ignored on Android
+   * DownloadManager batches, iOS, and Web.
    *
    * @default false
    */

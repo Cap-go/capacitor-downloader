@@ -12,6 +12,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -87,6 +88,7 @@ public class OkHttpDownloadExecutor {
         final Executor resubmitExecutor;
         final boolean wifiOnly;
         final boolean shouldWaitForNetwork;
+        boolean waitForNetworkBeforeNextAttempt;
         boolean parentDirEnsured;
         File parentDir;
         int retriesRemaining;
@@ -381,6 +383,17 @@ public class OkHttpDownloadExecutor {
         runSession(session);
     }
 
+    private static final class LocalFileIoException extends IOException {
+
+        LocalFileIoException(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
+    OutputStream openTempOutputStream(File tempFile) throws IOException {
+        return new FileOutputStream(tempFile);
+    }
+
     private void runSession(TransferSession session) {
         final ActiveDownload active = session.active;
         final String id = active.id;
@@ -408,7 +421,7 @@ public class OkHttpDownloadExecutor {
             }
 
             Network wifiNetwork = null;
-            if (session.wifiOnly || session.shouldWaitForNetwork) {
+            if (session.wifiOnly || session.waitForNetworkBeforeNextAttempt) {
                 try {
                     Network usableNetwork = findUsableNetworkImmediate(session.wifiOnly);
                     if (usableNetwork == null) {
@@ -463,6 +476,7 @@ public class OkHttpDownloadExecutor {
                         failWithError(active, missingNetworkStatePermissionMessage(securityException), completionListener);
                         return;
                     }
+                    session.waitForNetworkBeforeNextAttempt = false;
                     // Non-wifi-only downloads still proceed if ACCESS_NETWORK_STATE was removed by the app.
                 }
             }
@@ -505,18 +519,20 @@ public class OkHttpDownloadExecutor {
                     }
                 } else {
                     active.boundWifiNetwork = null;
-                    if (session.shouldWaitForNetwork) {
+                    if (session.waitForNetworkBeforeNextAttempt) {
                         try {
                             if (findUsableNetworkImmediate(false) == null) {
                                 resumeAfterNetworkFlap = true;
                             }
                         } catch (SecurityException ignored) {
+                            session.waitForNetworkBeforeNextAttempt = false;
                             // Fall through to OkHttp if ACCESS_NETWORK_STATE was removed by the app.
                         }
                     }
                 }
 
                 if (!resumeAfterNetworkFlap) {
+                    session.waitForNetworkBeforeNextAttempt = false;
                     File tempFile = null;
                     try {
                         OkHttpClient client = buildClientForNetwork(session.network, wifiNetwork);
@@ -547,7 +563,11 @@ public class OkHttpDownloadExecutor {
                         active.bytesTotal = 0L;
                         active.progress = 0f;
 
-                        tempFile = createTempDownloadFile(session.destinationFile, session.parentDir);
+                        try {
+                            tempFile = createTempDownloadFile(session.destinationFile, session.parentDir);
+                        } catch (IOException tempError) {
+                            throw new LocalFileIoException(tempError);
+                        }
                         active.tempFile = tempFile;
 
                         try (Response response = call.execute()) {
@@ -564,7 +584,6 @@ public class OkHttpDownloadExecutor {
 
                             int code = response.code();
                             if (code == 206) {
-                                active.httpStatusCode = code;
                                 tempFile.delete();
                                 failWithError(active, "Partial content (HTTP 206) is not supported", completionListener);
                                 return;
@@ -587,7 +606,13 @@ public class OkHttpDownloadExecutor {
                             long total = DownloadExpectedLength.resolveTotalBytes(response, body, session.lengthHeader);
                             active.bytesTotal = total;
 
-                            try (InputStream input = body.byteStream(); FileOutputStream output = new FileOutputStream(tempFile)) {
+                            OutputStream output = null;
+                            try (InputStream input = body.byteStream()) {
+                                try {
+                                    output = openTempOutputStream(tempFile);
+                                } catch (IOException openError) {
+                                    throw new LocalFileIoException(openError);
+                                }
                                 byte[] buffer = new byte[8192];
                                 long written = 0L;
                                 int read;
@@ -599,7 +624,11 @@ public class OkHttpDownloadExecutor {
                                         finishCancelled(active, tempFile, id, completionListener);
                                         return;
                                     }
-                                    output.write(buffer, 0, read);
+                                    try {
+                                        output.write(buffer, 0, read);
+                                    } catch (IOException writeError) {
+                                        throw new LocalFileIoException(writeError);
+                                    }
                                     written += read;
                                     active.bytesWritten = written;
                                     if (total > 0) {
@@ -616,9 +645,30 @@ public class OkHttpDownloadExecutor {
                                         }
                                     }
                                 }
+                                try {
+                                    output.close();
+                                    output = null;
+                                } catch (IOException closeError) {
+                                    output = null;
+                                    throw new LocalFileIoException(closeError);
+                                }
+                            } finally {
+                                if (output != null) {
+                                    try {
+                                        output.close();
+                                    } catch (IOException ignored) {
+                                        // Original exception or cancellation takes precedence.
+                                    }
+                                }
                             }
 
-                            if (!commitTempToDestination(active, tempFile, session.destinationFile)) {
+                            boolean committed;
+                            try {
+                                committed = commitTempToDestination(active, tempFile, session.destinationFile);
+                            } catch (IOException commitError) {
+                                throw new LocalFileIoException(commitError);
+                            }
+                            if (!committed) {
                                 finishCancelled(active, tempFile, id, completionListener);
                                 return;
                             }
@@ -639,7 +689,7 @@ public class OkHttpDownloadExecutor {
                             return;
                         }
                         String message = e.getMessage();
-                        if (DownloadConnectionRetry.isFilesystemIoMessage(message)) {
+                        if (e instanceof LocalFileIoException || DownloadConnectionRetry.isFilesystemIoMessage(message)) {
                             failWithError(active, message, completionListener);
                             return;
                         }
@@ -664,7 +714,16 @@ public class OkHttpDownloadExecutor {
                             active.bytesTotal = 0L;
                             active.progress = 0f;
                             session.reporter.reportProgress(id, 0f);
-                            pendingRetryDelayMs = DownloadConnectionRetry.delayMillisForAttempt(session.connectionFailureAttempt);
+                            if (
+                                !session.wifiOnly &&
+                                networkDropped &&
+                                session.shouldWaitForNetwork &&
+                                session.remainingNetworkWaitNanos() > 0L
+                            ) {
+                                session.waitForNetworkBeforeNextAttempt = true;
+                            } else {
+                                pendingRetryDelayMs = DownloadConnectionRetry.delayMillisForAttempt(session.connectionFailureAttempt);
+                            }
                         } else {
                             failWithError(active, message, completionListener);
                             return;
@@ -847,6 +906,7 @@ public class OkHttpDownloadExecutor {
                 if (session.wifiOnly) {
                     failWithError(active, missingNetworkStatePermissionMessage(securityException), session.completionListener);
                 } else {
+                    session.waitForNetworkBeforeNextAttempt = false;
                     resubmitParkedSession(session);
                 }
             }
@@ -1040,6 +1100,7 @@ public class OkHttpDownloadExecutor {
             if (parked.session.wifiOnly) {
                 failWithError(active, missingNetworkStatePermissionMessage(securityException), parked.session.completionListener);
             } else {
+                parked.session.waitForNetworkBeforeNextAttempt = false;
                 resubmitParkedSession(parked.session);
             }
             return;
@@ -1095,12 +1156,14 @@ public class OkHttpDownloadExecutor {
             }
         }
         boolean anyReady = wifiReady;
+        boolean anyReadyFromPermissionError = false;
         if (needsAnyCheck && !anyReady) {
             try {
                 anyReady = findUsableNetworkImmediate(false) != null;
             } catch (SecurityException ignored) {
                 // Non-wifi-only transfers fall through to OkHttp if ACCESS_NETWORK_STATE was removed.
                 anyReady = true;
+                anyReadyFromPermissionError = true;
             }
         }
         for (ParkedTransfer parked : snapshot) {
@@ -1108,6 +1171,9 @@ public class OkHttpDownloadExecutor {
                 continue;
             }
             if (parked.session.wifiOnly ? wifiReady : anyReady) {
+                if (anyReadyFromPermissionError && !parked.session.wifiOnly) {
+                    parked.session.waitForNetworkBeforeNextAttempt = false;
+                }
                 tryResumeParked(parked);
             }
         }

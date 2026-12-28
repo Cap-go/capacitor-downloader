@@ -821,21 +821,23 @@ public class CapacitorDownloaderPlugin extends Plugin {
             reservations.add(reservation);
         }
 
-        okHttpBatches.put(
-            batchId,
-            new OkHttpBatchOwnership(
-                batch.generation,
-                fileRequests,
-                reservations,
-                headers,
-                network,
-                retries,
-                networkWaitTimeoutMs,
-                lengthHeader
-            )
-        );
-        batch.committed.set(true);
-        okHttpProgressNotifier.started(batchId, call.getString("title"), call.getString("description"), notification);
+        synchronized (okHttpBatchHandoffLock) {
+            okHttpBatches.put(
+                batchId,
+                new OkHttpBatchOwnership(
+                    batch.generation,
+                    fileRequests,
+                    reservations,
+                    headers,
+                    network,
+                    retries,
+                    networkWaitTimeoutMs,
+                    lengthHeader
+                )
+            );
+            batch.committed.set(true);
+            okHttpProgressNotifier.started(batchId, call.getString("title"), call.getString("description"), notification);
+        }
 
         JSObject result = new JSObject();
         result.put("id", batchId);
@@ -929,8 +931,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     (childId, success, cancelled, errorMessage) ->
                         handler.post(() -> {
                             if (cancelled) {
+                                okHttpDownloadExecutor.clearCompleted(reservation);
                                 if (ownsBatch(batchId, batch) && !isBatchCancelled(batch) && !batch.failed.get()) {
-                                    dispatchNextOkHttpBatchFiles(batch, 1);
+                                    settleCancelledOkHttpBatchFile(batch, fileRequest.index);
                                 }
                                 return;
                             }
@@ -943,7 +946,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
                             okHttpDownloadExecutor.clearCompleted(reservation);
                             if (success) {
                                 completeOkHttpBatchFile(batch, fileRequest.index, bytes[0], bytes[1]);
-                            } else if (batch.continueOnHttpError && httpStatusCode > 0) {
+                            } else if (batch.continueOnHttpError && httpStatusCode >= 400) {
                                 failOkHttpBatchFileAndContinue(
                                     batch,
                                     fileRequest.index,
@@ -983,6 +986,42 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     completion.succeeded && !completion.usedCustomCompletionNotification
                 );
             } else {
+                dispatchNext = true;
+            }
+        }
+        if (dispatchNext) {
+            dispatchNextOkHttpBatchFiles(batch, 1);
+        }
+    }
+
+    private void settleCancelledOkHttpBatchFile(DownloadBatchState batch, int fileIndex) {
+        boolean dispatchNext = false;
+        synchronized (okHttpBatchHandoffLock) {
+            DownloadBatchState current = batches.get(batch.batchId);
+            if (current != batch || batch.failed.get() || batch.cancelled.get()) {
+                return;
+            }
+            boolean allSettled = batch.markFileFailed(fileIndex);
+            float overall = batch.overallProgress();
+            JSObject progressData = new JSObject();
+            progressData.put("id", batch.batchId);
+            progressData.put("progress", overall);
+            progressData.put("fileIndex", fileIndex);
+            progressData.put("fileProgress", 0f);
+            progressData.put("bytesWritten", 0L);
+            progressData.put("bytesTotal", 0L);
+            notifyListeners("downloadProgress", progressData);
+            if (allSettled) {
+                BatchFileCompletionResult completion = finalizeBatchCompletion(batch);
+                if (completion.allDone) {
+                    finishOkHttpBatchIfCurrent(
+                        batch,
+                        completion.succeeded,
+                        completion.succeeded && !completion.usedCustomCompletionNotification
+                    );
+                }
+            } else {
+                okHttpProgressNotifier.update(batch.batchId, overall);
                 dispatchNext = true;
             }
         }
@@ -1359,12 +1398,12 @@ public class CapacitorDownloaderPlugin extends Plugin {
         JSObject completedData = new JSObject();
         completedData.put("id", batchId);
         int failedCount = expectedBatch.failedCount();
-        boolean allFilesFailed = failedCount >= expectedBatch.fileCount;
+        boolean hasFailedFiles = failedCount > 0;
         if (failedCount > 0) {
             completedData.put("failedCount", failedCount);
         }
         notifyListeners("downloadCompleted", completedData);
-        if (allFilesFailed) {
+        if (hasFailedFiles) {
             completedNotificationStore.remove(batchId, storedGeneration);
             presentFailedDownloadNotification(batchId, storedGeneration);
             return new BatchFileCompletionResult(true, false, false);

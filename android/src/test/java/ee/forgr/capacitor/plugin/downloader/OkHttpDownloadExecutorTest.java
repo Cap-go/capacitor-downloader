@@ -3707,7 +3707,7 @@ public class OkHttpDownloadExecutorTest {
                 new JSObject(),
                 "cellular",
                 1,
-                5_000L,
+                60_000L,
                 null,
                 (id, progress) -> {},
                 (id, ok, cancelled, errorMessage) -> {
@@ -3734,10 +3734,17 @@ public class OkHttpDownloadExecutorTest {
             assertEquals(1, finished.getCount());
 
             // Attempt 2 fails offline with 0 retries left and no second free wait: must fail promptly.
+            long failStartNanos = System.nanoTime();
             activeNetwork.set(cellular);
             assertTrue(finished.await(5, TimeUnit.SECONDS));
+            long failElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - failStartNanos);
             assertFalse(okFlag.get());
             assertNotNull(error.get());
+            assertFalse(
+                "expected connection failure, not network wait timeout: " + error.get(),
+                error.get().contains("timed out waiting for network")
+            );
+            assertTrue("expected prompt failure without waiting (<1000ms), got " + failElapsedMs + "ms", failElapsedMs < 1_000L);
             assertEquals(3, server.getRequestCount());
             assertEquals(0, netExecutor.parkedTransferCount());
             assertFalse(netExecutor.hasActiveSharedNetworkPollForTests());

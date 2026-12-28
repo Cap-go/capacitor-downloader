@@ -529,7 +529,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             });
             restorer.start();
 
-            waitForEvents(() -> !plugin.eventsNamed("downloadCompleted").isEmpty());
+            waitForEvents(15_000L, () -> !plugin.eventsNamed("downloadCompleted").isEmpty());
             restorer.join(2_000L);
 
             assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
@@ -607,8 +607,9 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             verify(wifiCall, timeout(5000)).resolve(any());
 
             final OkHttpDownloadExecutor executorRef = wifiExecutor;
-            waitForEvents(() -> executorRef.parkedTransferCount() == 5);
+            waitForEvents(() -> executorRef.parkedTransferCount() == 4);
             assertEquals(4, wifiExecutor.availableTransferSlots());
+            assertTrue(wifiExecutor.hasActiveSharedWifiPollForTests());
 
             File cellularFile = new File(context.getFilesDir(), "cellular-unblocked.bin");
             cellularFile.delete();
@@ -635,14 +636,121 @@ public class CapacitorDownloaderPluginBatchEntryTest {
                 cellElapsedMs < 2_000L
             );
             assertTrue(cellularFile.exists());
-            assertEquals(5, wifiExecutor.parkedTransferCount());
+            assertEquals(4, wifiExecutor.parkedTransferCount());
 
             PluginCall stopCall = Mockito.mock(PluginCall.class);
             when(stopCall.getString("id")).thenReturn("parked-wifi-batch");
             plugin.stop(stopCall);
             verify(stopCall, timeout(2000)).resolve(any());
             assertEquals(0, wifiExecutor.parkedTransferCount());
+            assertFalse(wifiExecutor.hasActiveSharedWifiPollForTests());
             cellularFile.delete();
+        } finally {
+            if (wifiExecutor != null) {
+                wifiExecutor.shutdown();
+            }
+            server.shutdown();
+        }
+    }
+
+    @Test(timeout = 15_000)
+    public void okHttpBatchQueuedFilesPreserveWifiWaitBudgetUntilDispatched() throws Exception {
+        AtomicInteger dispatchedRequests = new AtomicInteger(0);
+        MockWebServer server = new MockWebServer();
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    dispatchedRequests.incrementAndGet();
+                    byte[] body = ("queued-" + request.getPath()).getBytes(StandardCharsets.UTF_8);
+                    return new MockResponse()
+                        .setBody(new okio.Buffer().write(body))
+                        .addHeader("Content-Length", String.valueOf(body.length));
+                }
+            }
+        );
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        OkHttpDownloadExecutor wifiExecutor = null;
+        try {
+            Context mockedContext = Mockito.mock(Context.class);
+            ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+            Network cellular = Mockito.mock(Network.class);
+            Network wifi1 = Mockito.mock(Network.class);
+            Network wifi2 = Mockito.mock(Network.class);
+            NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+            NetworkCapabilities wifi1Caps = Mockito.mock(NetworkCapabilities.class);
+            NetworkCapabilities wifi2Caps = Mockito.mock(NetworkCapabilities.class);
+            AtomicReference<Network> activeNetwork = new AtomicReference<>(cellular);
+
+            when(mockedContext.getApplicationContext()).thenReturn(mockedContext);
+            when(mockedContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+            when(connectivityManager.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+            when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+            when(connectivityManager.getNetworkCapabilities(wifi1)).thenReturn(wifi1Caps);
+            when(connectivityManager.getNetworkCapabilities(wifi2)).thenReturn(wifi2Caps);
+            when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+            when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+            when(wifi1Caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+            when(wifi1Caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+            when(wifi2Caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+            when(wifi2Caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+            Mockito.doAnswer((invocation) -> null)
+                .when(wifi1)
+                .bindSocket(ArgumentMatchers.any(Socket.class));
+            Mockito.doAnswer((invocation) -> null)
+                .when(wifi2)
+                .bindSocket(ArgumentMatchers.any(Socket.class));
+
+            wifiExecutor = new OkHttpDownloadExecutor(mockedContext);
+            setField(plugin, "okHttpDownloadExecutor", wifiExecutor);
+
+            String[] urls = {
+                server.url("/q0").toString(),
+                server.url("/q1").toString(),
+                server.url("/q2").toString(),
+                server.url("/q3").toString(),
+                server.url("/q4").toString()
+            };
+            String[] destinations = {
+                "files/queued-0.bin",
+                "files/queued-1.bin",
+                "files/queued-2.bin",
+                "files/queued-3.bin",
+                "files/queued-4.bin"
+            };
+            for (String destination : destinations) {
+                new File(context.getFilesDir(), destination.substring("files/".length())).delete();
+            }
+
+            PluginCall call = buildBatchCallWithUrlsAndDestinations("queued-budget-batch", urls, destinations, "okhttp", "progress");
+            when(call.getString("network")).thenReturn("wifi-only");
+            when(call.getInt("retries")).thenReturn(1);
+            when(call.getLong("networkWaitTimeoutMs")).thenReturn(600L);
+
+            plugin.download(call);
+            verify(call, timeout(5000)).resolve(any());
+
+            final OkHttpDownloadExecutor executorRef = wifiExecutor;
+            waitForEvents(() -> executorRef.parkedTransferCount() == 4);
+            // Files 0..3 consume 300ms of their 600ms budget; file 4 is still queued and un-started.
+            Thread.sleep(300L);
+            activeNetwork.set(wifi1);
+
+            // Once all four initial requests have hit the server, drop back to cellular before file 4 starts.
+            waitForEvents(() -> dispatchedRequests.get() >= 4);
+            activeNetwork.set(cellular);
+            // Wait 450ms: if file 4 had burned the initial 300ms wait while queued, 300 + 450 = 750ms > 600ms.
+            Thread.sleep(450L);
+            assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
+            activeNetwork.set(wifi2);
+
+            waitForEvents(() -> !plugin.eventsNamed("downloadCompleted").isEmpty());
+            assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
+            for (String destination : destinations) {
+                File f = new File(context.getFilesDir(), destination.substring("files/".length()));
+                assertTrue("missing " + f.getName(), f.exists());
+                f.delete();
+            }
         } finally {
             if (wifiExecutor != null) {
                 wifiExecutor.shutdown();
@@ -746,7 +854,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             });
             restorer.start();
 
-            waitForEvents(() -> !plugin.eventsNamed("downloadCompleted").isEmpty());
+            waitForEvents(15_000L, () -> !plugin.eventsNamed("downloadCompleted").isEmpty());
             restorer.join(2_000L);
 
             assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
@@ -872,10 +980,18 @@ public class CapacitorDownloaderPluginBatchEntryTest {
     }
 
     private void waitForEvents(java.util.function.BooleanSupplier condition) throws InterruptedException {
-        for (int attempt = 0; attempt < 100; attempt++) {
+        waitForEvents(10_000L, condition);
+    }
+
+    private void waitForEvents(long timeoutMs, java.util.function.BooleanSupplier condition) throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (true) {
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             if (condition.getAsBoolean()) {
                 return;
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                break;
             }
             Thread.sleep(50L);
         }

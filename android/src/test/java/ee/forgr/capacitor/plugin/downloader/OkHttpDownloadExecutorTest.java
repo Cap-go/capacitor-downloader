@@ -2261,6 +2261,140 @@ public class OkHttpDownloadExecutorTest {
         pool.shutdownNow();
     }
 
+    @Test(timeout = 10_000)
+    public void wifiOnlyResubmittedInvalidUrlReportsErrorThroughCompletionListener() throws Exception {
+        Context context = Mockito.mock(Context.class);
+        ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+        Network cellular = Mockito.mock(Network.class);
+        Network wifi = Mockito.mock(Network.class);
+        NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+        NetworkCapabilities wifiCaps = Mockito.mock(NetworkCapabilities.class);
+        AtomicReference<Network> activeNetwork = new AtomicReference<>(cellular);
+
+        when(context.getApplicationContext()).thenReturn(context);
+        when(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+        when(connectivityManager.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+        when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+        when(connectivityManager.getNetworkCapabilities(wifi)).thenReturn(wifiCaps);
+        when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        when(wifiCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+        when(wifiCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        Mockito.doAnswer((invocation) -> null)
+            .when(wifi)
+            .bindSocket(ArgumentMatchers.any(Socket.class));
+
+        OkHttpDownloadExecutor wifiExecutor = new OkHttpDownloadExecutor(context);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(true);
+        AtomicBoolean cancelledFlag = new AtomicBoolean(true);
+        AtomicReference<String> error = new AtomicReference<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = wifiExecutor.beginTransfer("invalid-resubmitted");
+        assertNotNull(reservation);
+        wifiExecutor.start(
+            reservation,
+            "not-a-valid-url",
+            new File(tempDir, "invalid-resubmitted.bin"),
+            new JSObject(),
+            "wifi-only",
+            1,
+            2_000L,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> {
+                success.set(ok);
+                cancelledFlag.set(cancelled);
+                error.set(errorMessage);
+                finished.countDown();
+            },
+            pool
+        );
+
+        assertEquals(1, wifiExecutor.parkedTransferCount());
+        Thread.sleep(100L);
+        activeNetwork.set(wifi);
+
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        assertFalse(success.get());
+        assertFalse(cancelledFlag.get());
+        assertNotNull(error.get());
+        assertNull(wifiExecutor.getActive("invalid-resubmitted"));
+        assertEquals(0, wifiExecutor.parkedTransferCount());
+        assertEquals(4, wifiExecutor.availableTransferSlots());
+        pool.shutdownNow();
+        wifiExecutor.shutdown();
+    }
+
+    @Test(timeout = 10_000)
+    public void manyParkedWifiTransfersShareSinglePollAndStopCleanly() throws Exception {
+        Context context = Mockito.mock(Context.class);
+        ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+        Network cellular = Mockito.mock(Network.class);
+        NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+        java.util.concurrent.atomic.AtomicInteger activeNetworkCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        when(context.getApplicationContext()).thenReturn(context);
+        when(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+        when(connectivityManager.getActiveNetwork()).thenAnswer((invocation) -> {
+            activeNetworkCalls.incrementAndGet();
+            return cellular;
+        });
+        when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+        when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+        OkHttpDownloadExecutor wifiExecutor = new OkHttpDownloadExecutor(context);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        int count = 20;
+        CountDownLatch cancelledLatch = new CountDownLatch(count);
+
+        for (int i = 0; i < count; i++) {
+            String taskId = "shared-poll-" + i;
+            OkHttpDownloadExecutor.ActiveDownload reservation = wifiExecutor.beginTransfer(taskId);
+            assertNotNull(reservation);
+            wifiExecutor.start(
+                reservation,
+                server.url("/shared-" + i).toString(),
+                new File(tempDir, taskId + ".bin"),
+                new JSObject(),
+                "wifi-only",
+                1,
+                5_000L,
+                null,
+                (id, progress) -> {},
+                (id, ok, cancelled, errorMessage) -> {
+                    if (cancelled) {
+                        cancelledLatch.countDown();
+                    }
+                },
+                pool
+            );
+        }
+
+        assertEquals(count, wifiExecutor.parkedTransferCount());
+        assertEquals(4, wifiExecutor.availableTransferSlots());
+        assertTrue(wifiExecutor.hasActiveSharedWifiPollForTests());
+        int callsAfterParking = activeNetworkCalls.get();
+
+        Thread.sleep(250L);
+        int pollsDuringWait = activeNetworkCalls.get() - callsAfterParking;
+        // Single shared poll (50ms interval without callback) makes ~5 checks over 250ms, not 20x5=100+.
+        assertTrue("expected shared poll calls (< 25), got " + pollsDuringWait, pollsDuringWait < 25);
+
+        for (int i = 0; i < count; i++) {
+            String taskId = "shared-poll-" + i;
+            assertTrue(wifiExecutor.cancel(taskId, new File(tempDir, taskId + ".bin")));
+        }
+
+        assertTrue(cancelledLatch.await(5, TimeUnit.SECONDS));
+        assertEquals(0, wifiExecutor.parkedTransferCount());
+        assertFalse(wifiExecutor.hasActiveSharedWifiPollForTests());
+        pool.shutdownNow();
+        wifiExecutor.shutdown();
+    }
+
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {
         server.setDispatcher(
             new Dispatcher() {

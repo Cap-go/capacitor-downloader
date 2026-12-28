@@ -43,14 +43,38 @@ public class CapacitorDownloaderPlugin extends Plugin {
     private final Map<String, String> batchChildOwners = new ConcurrentHashMap<>();
     private final Map<String, File> okHttpDestinationFiles = new ConcurrentHashMap<>();
 
+    private static final int OKHTTP_BATCH_MAX_IN_FLIGHT = 4;
+
     private static final class OkHttpBatchOwnership {
 
         final long generation;
         final List<BatchFileRequest> fileRequests;
+        final List<OkHttpDownloadExecutor.ActiveDownload> reservations;
+        final JSObject headers;
+        final String network;
+        final int retries;
+        final long networkWaitTimeoutMs;
+        final String lengthHeader;
+        int nextDispatchIndex;
 
-        OkHttpBatchOwnership(long generation, List<BatchFileRequest> fileRequests) {
+        OkHttpBatchOwnership(
+            long generation,
+            List<BatchFileRequest> fileRequests,
+            List<OkHttpDownloadExecutor.ActiveDownload> reservations,
+            JSObject headers,
+            String network,
+            int retries,
+            long networkWaitTimeoutMs,
+            String lengthHeader
+        ) {
             this.generation = generation;
             this.fileRequests = fileRequests;
+            this.reservations = reservations;
+            this.headers = headers;
+            this.network = network;
+            this.retries = retries;
+            this.networkWaitTimeoutMs = networkWaitTimeoutMs;
+            this.lengthHeader = lengthHeader;
         }
     }
 
@@ -787,7 +811,19 @@ public class CapacitorDownloaderPlugin extends Plugin {
             reservations.add(reservation);
         }
 
-        okHttpBatches.put(batchId, new OkHttpBatchOwnership(batch.generation, fileRequests));
+        okHttpBatches.put(
+            batchId,
+            new OkHttpBatchOwnership(
+                batch.generation,
+                fileRequests,
+                reservations,
+                headers,
+                network,
+                retries,
+                networkWaitTimeoutMs,
+                lengthHeader
+            )
+        );
         batch.committed.set(true);
         okHttpProgressNotifier.started(batchId, call.getString("title"), call.getString("description"), notification);
 
@@ -798,15 +834,44 @@ public class CapacitorDownloaderPlugin extends Plugin {
         putBatchEnqueueMetadata(result, batch, fileRequests.size());
         call.resolve(result);
 
-        for (int i = 0; i < fileRequests.size(); i++) {
-            if (!ownsBatch(batchId, batch) || isBatchCancelled(batch)) {
-                okHttpDownloadExecutor.abandonTransfer(reservations.get(i));
-                continue;
+        dispatchNextOkHttpBatchFiles(batch, OKHTTP_BATCH_MAX_IN_FLIGHT);
+    }
+
+    private void dispatchNextOkHttpBatchFiles(DownloadBatchState batch, int maxCount) {
+        List<BatchFileRequest> toStartRequests = new ArrayList<>();
+        List<OkHttpDownloadExecutor.ActiveDownload> toStartReservations = new ArrayList<>();
+        JSObject headers;
+        String network;
+        int retries;
+        long networkWaitTimeoutMs;
+        String lengthHeader;
+        synchronized (okHttpBatchHandoffLock) {
+            OkHttpBatchOwnership ownership = okHttpBatches.get(batch.batchId);
+            if (
+                ownership == null ||
+                ownership.generation != batch.generation ||
+                !ownsBatch(batch.batchId, batch) ||
+                isBatchCancelled(batch) ||
+                batch.failed.get()
+            ) {
+                return;
             }
+            headers = ownership.headers;
+            network = ownership.network;
+            retries = ownership.retries;
+            networkWaitTimeoutMs = ownership.networkWaitTimeoutMs;
+            lengthHeader = ownership.lengthHeader;
+            while (toStartRequests.size() < maxCount && ownership.nextDispatchIndex < ownership.fileRequests.size()) {
+                int index = ownership.nextDispatchIndex++;
+                toStartRequests.add(ownership.fileRequests.get(index));
+                toStartReservations.add(ownership.reservations.get(index));
+            }
+        }
+        for (int i = 0; i < toStartRequests.size(); i++) {
             startOkHttpBatchFile(
                 batch,
-                fileRequests.get(i),
-                reservations.get(i),
+                toStartRequests.get(i),
+                toStartReservations.get(i),
                 headers,
                 network,
                 retries,
@@ -895,6 +960,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
     }
 
     private void completeOkHttpBatchFile(DownloadBatchState batch, int fileIndex, long bytesWritten, long bytesTotal) {
+        boolean dispatchNext = false;
         synchronized (okHttpBatchHandoffLock) {
             BatchFileCompletionResult completion = completeBatchFile(batch, fileIndex, bytesWritten, bytesTotal);
             if (completion.allDone) {
@@ -903,11 +969,17 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     completion.succeeded,
                     completion.succeeded && !completion.usedCustomCompletionNotification
                 );
+            } else {
+                dispatchNext = true;
             }
+        }
+        if (dispatchNext) {
+            dispatchNextOkHttpBatchFiles(batch, 1);
         }
     }
 
     private void failOkHttpBatchFileAndContinue(DownloadBatchState batch, int fileIndex, String error, int httpStatusCode) {
+        boolean dispatchNext = false;
         synchronized (okHttpBatchHandoffLock) {
             DownloadBatchState current = batches.get(batch.batchId);
             if (current != batch || batch.failed.get() || batch.cancelled.get()) {
@@ -941,7 +1013,11 @@ public class CapacitorDownloaderPlugin extends Plugin {
                 }
             } else {
                 okHttpProgressNotifier.update(batch.batchId, overall);
+                dispatchNext = true;
             }
+        }
+        if (dispatchNext) {
+            dispatchNextOkHttpBatchFiles(batch, 1);
         }
     }
 

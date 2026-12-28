@@ -135,28 +135,12 @@ public class OkHttpDownloadExecutor {
         final boolean waitingForWifi;
         final long waitStartNanos;
         final AtomicBoolean claimed = new AtomicBoolean(false);
-        volatile ScheduledFuture<?> timeoutFuture;
-        volatile ScheduledFuture<?> pollFuture;
+        ScheduledFuture<?> timeoutFuture;
 
         ParkedTransfer(TransferSession session, boolean waitingForWifi, long waitStartNanos) {
             this.session = session;
             this.waitingForWifi = waitingForWifi;
             this.waitStartNanos = waitStartNanos;
-        }
-
-        boolean claim() {
-            return claimed.compareAndSet(false, true);
-        }
-
-        void cancelFutures() {
-            ScheduledFuture<?> timeout = timeoutFuture;
-            if (timeout != null) {
-                timeout.cancel(false);
-            }
-            ScheduledFuture<?> poll = pollFuture;
-            if (poll != null) {
-                poll.cancel(false);
-            }
         }
     }
 
@@ -164,6 +148,7 @@ public class OkHttpDownloadExecutor {
     private final Map<String, ActiveDownload> activeDownloads = new ConcurrentHashMap<>();
     private final Map<String, ParkedTransfer> parkedTransfers = new ConcurrentHashMap<>();
     private final Object parkLock = new Object();
+    private ScheduledFuture<?> sharedWifiPollFuture;
     private final ScheduledThreadPoolExecutor wifiWaitScheduler;
     private final Semaphore transferSlots = new Semaphore(MAX_CONCURRENT_TRANSFERS, true);
     private final Context context;
@@ -256,6 +241,12 @@ public class OkHttpDownloadExecutor {
 
     int parkedTransferCount() {
         return parkedTransfers.size();
+    }
+
+    boolean hasActiveSharedWifiPollForTests() {
+        synchronized (parkLock) {
+            return sharedWifiPollFuture != null;
+        }
     }
 
     /**
@@ -741,35 +732,48 @@ public class OkHttpDownloadExecutor {
         ensureWifiNetworkCallback();
         final ActiveDownload active = session.active;
         final ParkedTransfer parked = new ParkedTransfer(session, true, System.nanoTime());
+        boolean cancelledBeforePark = false;
+        boolean shutdownBeforePark = false;
+        boolean rejected = false;
+        ScheduledFuture<?> timeoutToCancel = null;
+        ScheduledFuture<?> pollToCancel = null;
         synchronized (parkLock) {
             if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
-                finishCancelled(active, null, active.id, session.completionListener);
-                return;
+                cancelledBeforePark = true;
+            } else if (shutdown) {
+                shutdownBeforePark = true;
+            } else {
+                try {
+                    parked.timeoutFuture = wifiWaitScheduler.schedule(
+                        () -> handleWifiWaitTimeout(parked),
+                        Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingWaitNanos)),
+                        TimeUnit.MILLISECONDS
+                    );
+                    parkedTransfers.put(active.id, parked);
+                    ensureSharedWifiPollLocked();
+                } catch (RejectedExecutionException ignored) {
+                    rejected = true;
+                    parked.claimed.set(true);
+                    timeoutToCancel = parked.timeoutFuture;
+                    parked.timeoutFuture = null;
+                    parkedTransfers.remove(active.id, parked);
+                    pollToCancel = stopSharedWifiPollIfIdleLocked();
+                }
             }
-            if (shutdown) {
-                failWithError(active, "Download manager is shutting down", session.completionListener);
-                return;
-            }
-            parkedTransfers.put(active.id, parked);
-            long pollMs = wifiNetworkCallbackRegistered ? WIFI_WAIT_CALLBACK_POLL_MS : WIFI_DISCOVERY_POLL_MS;
-            try {
-                parked.timeoutFuture = wifiWaitScheduler.schedule(
-                    () -> handleWifiWaitTimeout(parked),
-                    Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingWaitNanos)),
-                    TimeUnit.MILLISECONDS
-                );
-                parked.pollFuture = wifiWaitScheduler.scheduleWithFixedDelay(
-                    () -> pollParkedWifi(parked),
-                    pollMs,
-                    pollMs,
-                    TimeUnit.MILLISECONDS
-                );
-            } catch (RejectedExecutionException rejected) {
-                parkedTransfers.remove(active.id, parked);
-                parked.cancelFutures();
-                failWithError(active, "Download manager is shutting down", session.completionListener);
-                return;
-            }
+        }
+        if (timeoutToCancel != null) {
+            timeoutToCancel.cancel(false);
+        }
+        if (pollToCancel != null) {
+            pollToCancel.cancel(false);
+        }
+        if (cancelledBeforePark) {
+            finishCancelled(active, null, active.id, session.completionListener);
+            return;
+        }
+        if (shutdownBeforePark || rejected) {
+            failWithError(active, "Download manager is shutting down", session.completionListener);
+            return;
         }
         // Handle Wi-Fi becoming available right between the initial check and callback/park registration.
         if (findUsableWifiNetworkImmediate() != null) {
@@ -780,54 +784,118 @@ public class OkHttpDownloadExecutor {
     private void parkForRetryDelay(TransferSession session, long delayMs) {
         final ActiveDownload active = session.active;
         final ParkedTransfer parked = new ParkedTransfer(session, false, System.nanoTime());
+        boolean cancelledBeforePark = false;
+        boolean shutdownBeforePark = false;
+        boolean rejected = false;
         synchronized (parkLock) {
             if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
-                finishCancelled(active, null, active.id, session.completionListener);
-                return;
+                cancelledBeforePark = true;
+            } else if (shutdown) {
+                shutdownBeforePark = true;
+            } else {
+                try {
+                    parked.timeoutFuture = wifiWaitScheduler.schedule(
+                        () -> resumeParkedRetryDelay(parked),
+                        Math.max(1L, delayMs),
+                        TimeUnit.MILLISECONDS
+                    );
+                    parkedTransfers.put(active.id, parked);
+                } catch (RejectedExecutionException ignored) {
+                    rejected = true;
+                    parked.claimed.set(true);
+                    parkedTransfers.remove(active.id, parked);
+                }
             }
-            if (shutdown) {
-                failWithError(active, "Download manager is shutting down", session.completionListener);
-                return;
-            }
-            parkedTransfers.put(active.id, parked);
-            try {
-                parked.timeoutFuture = wifiWaitScheduler.schedule(
-                    () -> resumeParkedRetryDelay(parked),
-                    Math.max(1L, delayMs),
-                    TimeUnit.MILLISECONDS
-                );
-            } catch (RejectedExecutionException rejected) {
-                parkedTransfers.remove(active.id, parked);
-                failWithError(active, "Download manager is shutting down", session.completionListener);
-            }
+        }
+        if (cancelledBeforePark) {
+            finishCancelled(active, null, active.id, session.completionListener);
+            return;
+        }
+        if (shutdownBeforePark || rejected) {
+            failWithError(active, "Download manager is shutting down", session.completionListener);
         }
     }
 
-    private void pollParkedWifi(ParkedTransfer parked) {
-        ActiveDownload active = parked.session.active;
-        if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
-            cancelParkedEntry(parked, true);
+    private void ensureSharedWifiPollLocked() {
+        if (shutdown || sharedWifiPollFuture != null) {
             return;
         }
+        long pollMs = wifiNetworkCallbackRegistered ? WIFI_WAIT_CALLBACK_POLL_MS : WIFI_DISCOVERY_POLL_MS;
+        sharedWifiPollFuture = wifiWaitScheduler.scheduleWithFixedDelay(this::pollSharedWifi, pollMs, pollMs, TimeUnit.MILLISECONDS);
+    }
+
+    private ScheduledFuture<?> stopSharedWifiPollIfIdleLocked() {
+        if (sharedWifiPollFuture == null) {
+            return null;
+        }
+        for (ParkedTransfer entry : parkedTransfers.values()) {
+            if (entry.waitingForWifi) {
+                return null;
+            }
+        }
+        ScheduledFuture<?> toCancel = sharedWifiPollFuture;
+        sharedWifiPollFuture = null;
+        return toCancel;
+    }
+
+    private boolean claimAndRemoveParked(ParkedTransfer parked) {
+        ScheduledFuture<?> timeoutToCancel;
+        ScheduledFuture<?> pollToCancel;
+        synchronized (parkLock) {
+            if (!parked.claimed.compareAndSet(false, true)) {
+                return false;
+            }
+            parkedTransfers.remove(parked.session.active.id, parked);
+            timeoutToCancel = parked.timeoutFuture;
+            parked.timeoutFuture = null;
+            pollToCancel = stopSharedWifiPollIfIdleLocked();
+        }
+        if (timeoutToCancel != null) {
+            timeoutToCancel.cancel(false);
+        }
+        if (pollToCancel != null) {
+            pollToCancel.cancel(false);
+        }
+        return true;
+    }
+
+    private void pollSharedWifi() {
         if (shutdown) {
-            failParkedShutdown(parked);
             return;
+        }
+        List<ParkedTransfer> snapshot;
+        synchronized (parkLock) {
+            snapshot = new ArrayList<>(parkedTransfers.values());
+        }
+        for (ParkedTransfer parked : snapshot) {
+            if (!parked.waitingForWifi) {
+                continue;
+            }
+            ActiveDownload active = parked.session.active;
+            if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
+                cancelParkedEntry(parked, true);
+            }
         }
         if (!wifiNetworkCallbackRegistered) {
             ensureWifiNetworkCallback();
         }
         if (findUsableWifiNetworkImmediate() != null) {
-            tryResumeParked(parked);
+            wakeParkedWifiTransfers();
+        }
+        ScheduledFuture<?> pollToCancel;
+        synchronized (parkLock) {
+            pollToCancel = stopSharedWifiPollIfIdleLocked();
+        }
+        if (pollToCancel != null) {
+            pollToCancel.cancel(false);
         }
     }
 
     private void handleWifiWaitTimeout(ParkedTransfer parked) {
-        if (!parked.claim()) {
+        if (!claimAndRemoveParked(parked)) {
             return;
         }
         ActiveDownload active = parked.session.active;
-        parkedTransfers.remove(active.id, parked);
-        parked.cancelFutures();
         if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
             finishCancelled(active, null, active.id, parked.session.completionListener);
             return;
@@ -845,12 +913,10 @@ public class OkHttpDownloadExecutor {
     }
 
     private void resumeParkedRetryDelay(ParkedTransfer parked) {
-        if (!parked.claim()) {
+        if (!claimAndRemoveParked(parked)) {
             return;
         }
         ActiveDownload active = parked.session.active;
-        parkedTransfers.remove(active.id, parked);
-        parked.cancelFutures();
         if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
             finishCancelled(active, null, active.id, parked.session.completionListener);
             return;
@@ -863,10 +929,17 @@ public class OkHttpDownloadExecutor {
     }
 
     private void wakeParkedWifiTransfers() {
-        if (parkedTransfers.isEmpty() || findUsableWifiNetworkImmediate() == null) {
+        List<ParkedTransfer> snapshot;
+        synchronized (parkLock) {
+            if (parkedTransfers.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<>(parkedTransfers.values());
+        }
+        if (findUsableWifiNetworkImmediate() == null) {
             return;
         }
-        for (ParkedTransfer parked : new ArrayList<>(parkedTransfers.values())) {
+        for (ParkedTransfer parked : snapshot) {
             if (parked.waitingForWifi) {
                 tryResumeParked(parked);
             }
@@ -874,12 +947,10 @@ public class OkHttpDownloadExecutor {
     }
 
     private void tryResumeParked(ParkedTransfer parked) {
-        if (!parked.claim()) {
+        if (!claimAndRemoveParked(parked)) {
             return;
         }
         ActiveDownload active = parked.session.active;
-        parkedTransfers.remove(active.id, parked);
-        parked.cancelFutures();
         if (parked.waitingForWifi) {
             parked.session.addNetworkWaitNanos(System.nanoTime() - parked.waitStartNanos);
         }
@@ -896,7 +967,18 @@ public class OkHttpDownloadExecutor {
 
     private void resubmitParkedSession(TransferSession session) {
         try {
-            session.resubmitExecutor.execute(() -> runSession(session));
+            session.resubmitExecutor.execute(() -> {
+                try {
+                    runSession(session);
+                } catch (RuntimeException error) {
+                    activeDownloads.remove(session.active.id, session.active);
+                    failWithError(
+                        session.active,
+                        error.getMessage() != null ? error.getMessage() : "Download failed",
+                        session.completionListener
+                    );
+                }
+            });
         } catch (RejectedExecutionException rejected) {
             failWithError(session.active, "Download manager is shutting down", session.completionListener);
         }
@@ -905,7 +987,7 @@ public class OkHttpDownloadExecutor {
     private void cancelParkedTransfer(ActiveDownload active, boolean notifyListener) {
         ParkedTransfer parked;
         synchronized (parkLock) {
-            parked = parkedTransfers.remove(active.id);
+            parked = parkedTransfers.get(active.id);
         }
         if (parked != null && parked.session.active == active) {
             cancelParkedEntry(parked, notifyListener);
@@ -913,12 +995,10 @@ public class OkHttpDownloadExecutor {
     }
 
     private void cancelParkedEntry(ParkedTransfer parked, boolean notifyListener) {
-        if (!parked.claim()) {
+        if (!claimAndRemoveParked(parked)) {
             return;
         }
         ActiveDownload active = parked.session.active;
-        parkedTransfers.remove(active.id, parked);
-        parked.cancelFutures();
         if (notifyListener) {
             finishCancelled(active, null, active.id, parked.session.completionListener);
         } else {
@@ -927,12 +1007,10 @@ public class OkHttpDownloadExecutor {
     }
 
     private void failParkedShutdown(ParkedTransfer parked) {
-        if (!parked.claim()) {
+        if (!claimAndRemoveParked(parked)) {
             return;
         }
         ActiveDownload active = parked.session.active;
-        parkedTransfers.remove(active.id, parked);
-        parked.cancelFutures();
         if (active.cancelled.get()) {
             finishCancelled(active, null, active.id, parked.session.completionListener);
             return;
@@ -1169,10 +1247,15 @@ public class OkHttpDownloadExecutor {
 
     public void shutdown() {
         List<ParkedTransfer> drained;
+        ScheduledFuture<?> pollToCancel;
         synchronized (parkLock) {
             shutdown = true;
             drained = new ArrayList<>(parkedTransfers.values());
-            parkedTransfers.clear();
+            pollToCancel = sharedWifiPollFuture;
+            sharedWifiPollFuture = null;
+        }
+        if (pollToCancel != null) {
+            pollToCancel.cancel(false);
         }
         synchronized (wifiNetworkCallbackLock) {
             if (wifiNetworkCallbackRegistered && connectivityManager != null) {

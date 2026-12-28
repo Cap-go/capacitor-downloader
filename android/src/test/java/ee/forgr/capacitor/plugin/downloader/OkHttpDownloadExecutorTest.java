@@ -24,9 +24,12 @@ import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -849,7 +852,7 @@ public class OkHttpDownloadExecutorTest {
         assertTrue(largeSamples.get(0) > 0f && largeSamples.get(0) < 1f);
         assertEquals(1f, largeSamples.get(1), 0f);
 
-        byte[] smallPayload = new byte[4096];
+        byte[] smallPayload = new byte[] { 42 };
         server.enqueue(
             new MockResponse()
                 .setBody(new okio.Buffer().write(smallPayload))
@@ -905,34 +908,227 @@ public class OkHttpDownloadExecutorTest {
         OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> 1_000_000_000L);
 
         byte[] payload = new byte[10 * 8192];
-        server.enqueue(
-            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
-        );
-        server.enqueue(
-            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
-        );
-
-        List<Float> samplesA = downloadAndCollectProgress(
-            throttledExecutor,
-            "file-a",
-            "/file-a",
-            new File(tempDir, "file-a.bin"),
-            payload.length
-        );
-        List<Float> samplesB = downloadAndCollectProgress(
-            throttledExecutor,
-            "file-b",
-            "/file-b",
-            new File(tempDir, "file-b.bin"),
-            payload.length
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getPath();
+                    if ("/file-a".equals(path) || "/file-b".equals(path)) {
+                        return new MockResponse()
+                            .setBody(new okio.Buffer().write(payload))
+                            .addHeader("Content-Length", String.valueOf(payload.length));
+                    }
+                    return new MockResponse().setResponseCode(404);
+                }
+            }
         );
 
+        CountDownLatch bothReportedFirstChunk = new CountDownLatch(2);
+        CountDownLatch finished = new CountDownLatch(2);
+        AtomicBoolean successA = new AtomicBoolean(false);
+        AtomicBoolean successB = new AtomicBoolean(false);
+        AtomicBoolean overlappedA = new AtomicBoolean(false);
+        AtomicBoolean overlappedB = new AtomicBoolean(false);
+        List<Float> samplesA = new ArrayList<>();
+        List<Float> samplesB = new ArrayList<>();
+        File destA = new File(tempDir, "file-a.bin");
+        File destB = new File(tempDir, "file-b.bin");
+
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            workers.submit(() -> {
+                OkHttpDownloadExecutor.ActiveDownload reservation = throttledExecutor.beginTransfer("file-a");
+                assertNotNull(reservation);
+                throttledExecutor.start(
+                    reservation,
+                    server.url("/file-a").toString(),
+                    destA,
+                    new JSObject(),
+                    "cellular",
+                    0,
+                    null,
+                    (id, progress) -> {
+                        samplesA.add(progress);
+                        if (samplesA.size() == 1) {
+                            bothReportedFirstChunk.countDown();
+                            try {
+                                overlappedA.set(bothReportedFirstChunk.await(5, TimeUnit.SECONDS));
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    },
+                    (id, ok, cancelled, errorMessage) -> {
+                        successA.set(ok);
+                        finished.countDown();
+                    }
+                );
+            });
+            workers.submit(() -> {
+                OkHttpDownloadExecutor.ActiveDownload reservation = throttledExecutor.beginTransfer("file-b");
+                assertNotNull(reservation);
+                throttledExecutor.start(
+                    reservation,
+                    server.url("/file-b").toString(),
+                    destB,
+                    new JSObject(),
+                    "cellular",
+                    0,
+                    null,
+                    (id, progress) -> {
+                        samplesB.add(progress);
+                        if (samplesB.size() == 1) {
+                            bothReportedFirstChunk.countDown();
+                            try {
+                                overlappedB.set(bothReportedFirstChunk.await(5, TimeUnit.SECONDS));
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    },
+                    (id, ok, cancelled, errorMessage) -> {
+                        successB.set(ok);
+                        finished.countDown();
+                    }
+                );
+            });
+
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+        } finally {
+            workers.shutdownNow();
+            workers.awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        assertTrue(overlappedA.get());
+        assertTrue(overlappedB.get());
+        assertTrue(successA.get());
+        assertTrue(successB.get());
+        assertEquals(payload.length, destA.length());
+        assertEquals(payload.length, destB.length());
         assertEquals(2, samplesA.size());
         assertTrue(samplesA.get(0) > 0f && samplesA.get(0) < 1f);
         assertEquals(1f, samplesA.get(1), 0f);
         assertEquals(2, samplesB.size());
         assertTrue(samplesB.get(0) > 0f && samplesB.get(0) < 1f);
         assertEquals(1f, samplesB.get(1), 0f);
+    }
+
+    @Test(timeout = 10_000)
+    public void unknownLengthEmitsInitialZeroAndFinalOneWhenThrottled() throws Exception {
+        byte[] payload = new byte[5 * 8192];
+        server.enqueue(new MockResponse().setChunkedBody(new okio.Buffer().write(payload), 8192));
+
+        AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+        long stepNs = TimeUnit.MILLISECONDS.toNanos(300L);
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> clockNs.addAndGet(stepNs));
+
+        List<Float> samples = downloadAndCollectProgress(
+            throttledExecutor,
+            "unknown-length-throttled",
+            "/unknown-length-throttled",
+            new File(tempDir, "unknown-length-throttled.bin"),
+            payload.length
+        );
+        assertEquals(Arrays.asList(0f, 1f), samples);
+    }
+
+    @Test(timeout = 20_000)
+    public void retryResetsProgressToZeroAndThrottlesNextAttemptFreshly() throws Exception {
+        byte[] payload = new byte[10 * 8192];
+        server.enqueue(
+            new MockResponse()
+                .setBody(new okio.Buffer().write(payload))
+                .addHeader("Content-Length", String.valueOf(payload.length))
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+        );
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> 5_000_000_000L);
+
+        File destination = new File(tempDir, "retry-progress.bin");
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(false);
+        List<Float> samples = new ArrayList<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = throttledExecutor.beginTransfer("retry-progress");
+        assertNotNull(reservation);
+        throttledExecutor.start(
+            reservation,
+            server.url("/retry-progress").toString(),
+            destination,
+            new JSObject(),
+            "cellular",
+            1,
+            null,
+            (id, progress) -> samples.add(progress),
+            (id, ok, cancelled, errorMessage) -> {
+                success.set(ok);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(15, TimeUnit.SECONDS));
+        assertTrue(success.get());
+        assertEquals(2, server.getRequestCount());
+        assertEquals(payload.length, destination.length());
+        assertEquals("expected [attempt1, 0, attempt2, 1], got " + samples, 4, samples.size());
+        assertTrue(samples.get(0) > 0f && samples.get(0) < 1f);
+        assertEquals(0f, samples.get(1), 0f);
+        assertTrue(samples.get(2) > 0f && samples.get(2) < 1f);
+        assertEquals(1f, samples.get(3), 0f);
+    }
+
+    @Test(timeout = 10_000)
+    public void cancelledTransferDoesNotEmitFinalOneProgress() throws Exception {
+        byte[] payload = new byte[20 * 8192];
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        OkHttpDownloadExecutor throttledExecutor = new OkHttpDownloadExecutor(context, () -> 5_000_000_000L);
+
+        File destination = new File(tempDir, "cancel-progress.bin");
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(true);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        List<Float> samples = new ArrayList<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = throttledExecutor.beginTransfer("cancel-progress");
+        assertNotNull(reservation);
+        throttledExecutor.start(
+            reservation,
+            server.url("/cancel-progress").toString(),
+            destination,
+            new JSObject(),
+            "cellular",
+            0,
+            null,
+            (id, progress) -> {
+                samples.add(progress);
+                if (progress > 0f && progress < 1f) {
+                    throttledExecutor.cancel("cancel-progress", destination);
+                }
+            },
+            (id, ok, wasCancelled, errorMessage) -> {
+                success.set(ok);
+                cancelled.set(wasCancelled);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        assertFalse(success.get());
+        assertTrue(cancelled.get());
+        assertEquals(1, samples.size());
+        assertTrue(samples.get(0) > 0f && samples.get(0) < 1f);
     }
 
     private List<Float> downloadAndCollectProgress(

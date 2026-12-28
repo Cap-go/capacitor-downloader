@@ -193,8 +193,9 @@ export interface DownloadOptions {
    *
    * Defaults to `0` (no retries). On a retry, the file is downloaded again from the start after a delay of
    * 5 seconds times the attempt number (5 s, then 10 s, then 15 s, and so on). Progress for the file resets to 0.
-   * On Android OkHttp when `retries > 0` and `network` is `'wifi-only'`, the transfer waits for an allowed network
-   * up to `networkWaitTimeoutMs` before failing instead of failing immediately when Wi-Fi is unavailable or drops.
+   * On Android OkHttp when `retries > 0`, the transfer waits for any allowed network (any internet connection for
+   * default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) up to `networkWaitTimeoutMs` before failing instead
+   * of failing immediately when connectivity is unavailable or drops.
    * HTTP errors, cancellation, and file-system errors are not retried. Android DownloadManager and Web ignore this option.
    *
    * @default 0
@@ -202,10 +203,11 @@ export interface DownloadOptions {
    */
   retries?: number;
   /**
-   * Maximum total time in milliseconds per file across attempts to wait for an allowed network (such as Wi-Fi when
-   * `network` is `'wifi-only'`) when `retries` is greater than `0` on Android OkHttp downloads.
+   * Maximum total time in milliseconds per file across attempts to wait for an allowed network (any internet connection
+   * for default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) when `retries` is greater than `0` on Android
+   * OkHttp downloads.
    *
-   * Defaults to `300000` (5 minutes), capped at `600000` (10 minutes). Set to `0` to fail immediately when an allowed
+   * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
    * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
    * threads. Ignored when `retries` is `0`, and ignored on Android DownloadManager, iOS (where URLSession waits
    * natively), and Web.
@@ -355,19 +357,20 @@ export interface DownloadBatchOptions {
    *
    * Defaults to `0` (no retries). Applied to every entry in `files`. See {@link DownloadOptions.retries} for delay and
    * error rules. While one file retries, the batch continues and other files are unaffected. On Android OkHttp when
-   * `retries > 0` and `network` is `'wifi-only'`, transfers wait for an allowed network up to `networkWaitTimeoutMs`
-   * before failing instead of failing immediately when Wi-Fi is unavailable or drops. Android DownloadManager batches
-   * ignore this option.
+   * `retries > 0`, transfers wait for any allowed network (any internet connection for default/`'cellular'`, or Wi-Fi
+   * when `network` is `'wifi-only'`) up to `networkWaitTimeoutMs` before failing instead of failing immediately when
+   * connectivity is unavailable or drops. Android DownloadManager batches ignore this option.
    *
    * @default 0
    * @since 8.9.0
    */
   retries?: number;
   /**
-   * Maximum total time in milliseconds per file across attempts to wait for an allowed network (such as Wi-Fi when
-   * `network` is `'wifi-only'`) when `retries` is greater than `0` on Android OkHttp batch downloads.
+   * Maximum total time in milliseconds per file across attempts to wait for an allowed network (any internet connection
+   * for default/`'cellular'`, or Wi-Fi when `network` is `'wifi-only'`) when `retries` is greater than `0` on Android
+   * OkHttp batch downloads.
    *
-   * Defaults to `300000` (5 minutes), capped at `600000` (10 minutes). Set to `0` to fail immediately when an allowed
+   * Defaults to `300000` (5 minutes), capped at `1800000` (30 minutes). Set to `0` to fail immediately when an allowed
    * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
    * threads. Ignored when `retries` is `0`, and ignored on Android DownloadManager, iOS (where URLSession waits
    * natively), and Web.

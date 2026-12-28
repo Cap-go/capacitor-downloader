@@ -611,7 +611,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             final OkHttpDownloadExecutor executorRef = wifiExecutor;
             waitForEvents(() -> executorRef.parkedTransferCount() == 4);
             assertEquals(4, wifiExecutor.availableTransferSlots());
-            assertTrue(wifiExecutor.hasActiveSharedWifiPollForTests());
+            assertTrue(wifiExecutor.hasActiveSharedNetworkPollForTests());
 
             File cellularFile = new File(context.getFilesDir(), "cellular-unblocked.bin");
             cellularFile.delete();
@@ -645,7 +645,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             plugin.stop(stopCall);
             verify(stopCall, timeout(2000)).resolve(any());
             assertEquals(0, wifiExecutor.parkedTransferCount());
-            assertFalse(wifiExecutor.hasActiveSharedWifiPollForTests());
+            assertFalse(wifiExecutor.hasActiveSharedNetworkPollForTests());
             cellularFile.delete();
         } finally {
             if (wifiExecutor != null) {
@@ -720,7 +720,7 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             plugin.stop(stopBatchCall);
             verify(stopBatchCall, timeout(2000)).resolve(any());
             assertEquals(0, wifiExecutor.parkedTransferCount());
-            assertFalse(wifiExecutor.hasActiveSharedWifiPollForTests());
+            assertFalse(wifiExecutor.hasActiveSharedNetworkPollForTests());
         } finally {
             if (wifiExecutor != null) {
                 wifiExecutor.shutdown();
@@ -946,6 +946,113 @@ public class CapacitorDownloaderPluginBatchEntryTest {
         } finally {
             if (wifiExecutor != null) {
                 wifiExecutor.shutdown();
+            }
+            server.shutdown();
+        }
+    }
+
+    @Test(timeout = 20_000)
+    public void okHttpBatchMidTransferCellularDropRecoversAndCompletes() throws Exception {
+        AtomicInteger f1Attempts = new AtomicInteger(0);
+        MockWebServer server = new MockWebServer();
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    byte[] body = ("data-" + request.getPath()).getBytes(StandardCharsets.UTF_8);
+                    if ("/c1".equals(request.getPath()) && f1Attempts.getAndIncrement() == 0) {
+                        return new MockResponse()
+                            .setBody(new okio.Buffer().write(body))
+                            .addHeader("Content-Length", String.valueOf(body.length))
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
+                    }
+                    return new MockResponse()
+                        .setBody(new okio.Buffer().write(body))
+                        .addHeader("Content-Length", String.valueOf(body.length));
+                }
+            }
+        );
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        OkHttpDownloadExecutor netExecutor = null;
+        try {
+            Context mockedContext = Mockito.mock(Context.class);
+            ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+            Network cellular1 = Mockito.mock(Network.class);
+            Network cellular2 = Mockito.mock(Network.class);
+            NetworkCapabilities cellular1Caps = Mockito.mock(NetworkCapabilities.class);
+            NetworkCapabilities cellular2Caps = Mockito.mock(NetworkCapabilities.class);
+            AtomicReference<Network> activeNetwork = new AtomicReference<>(cellular1);
+            java.util.concurrent.atomic.AtomicBoolean cellular1Usable = new java.util.concurrent.atomic.AtomicBoolean(true);
+            java.util.concurrent.atomic.AtomicBoolean droppedOnce = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            when(mockedContext.getApplicationContext()).thenReturn(mockedContext);
+            when(mockedContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+            when(connectivityManager.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+            when(connectivityManager.getNetworkCapabilities(cellular1)).thenAnswer((invocation) ->
+                cellular1Usable.get() ? cellular1Caps : null
+            );
+            when(connectivityManager.getNetworkCapabilities(cellular2)).thenReturn(cellular2Caps);
+            when(cellular1Caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+            when(cellular1Caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+            when(cellular2Caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+            when(cellular2Caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+            netExecutor = new OkHttpDownloadExecutor(mockedContext);
+            setField(plugin, "okHttpDownloadExecutor", netExecutor);
+
+            File f0 = new File(context.getFilesDir(), "mid-cell-0.bin");
+            File f1 = new File(context.getFilesDir(), "mid-cell-1.bin");
+            File f2 = new File(context.getFilesDir(), "mid-cell-2.bin");
+            f0.delete();
+            f1.delete();
+            f2.delete();
+
+            PluginCall call = buildBatchCallWithUrlsAndDestinations(
+                "mid-drop-cell-batch",
+                new String[] { server.url("/c0").toString(), server.url("/c1").toString(), server.url("/c2").toString() },
+                new String[] { "files/mid-cell-0.bin", "files/mid-cell-1.bin", "files/mid-cell-2.bin" },
+                "okhttp",
+                "progress"
+            );
+            when(call.getString("network")).thenReturn("cellular");
+            when(call.getInt("retries")).thenReturn(2);
+            when(call.getLong("networkWaitTimeoutMs")).thenReturn(15_000L);
+
+            plugin.download(call);
+            verify(call, timeout(5000)).resolve(any());
+            waitForEvents(() -> f1Attempts.get() >= 1);
+            if (droppedOnce.compareAndSet(false, true)) {
+                cellular1Usable.set(false);
+                activeNetwork.set(null);
+            }
+            assertEquals(1, OkHttpDownloadForegroundService.peekLastKnownActiveDownloadsForTests());
+
+            Thread restorer = new Thread(() -> {
+                try {
+                    Thread.sleep(5_200L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                activeNetwork.set(cellular2);
+            });
+            restorer.start();
+
+            waitForEvents(15_000L, () -> !plugin.eventsNamed("downloadCompleted").isEmpty());
+            restorer.join(2_000L);
+
+            assertTrue(plugin.eventsNamed("downloadFailed").isEmpty());
+            assertEquals(1, plugin.eventsNamed("downloadCompleted").size());
+            assertTrue(f0.exists());
+            assertTrue(f1.exists());
+            assertTrue(f2.exists());
+            assertEquals(0, OkHttpDownloadForegroundService.peekLastKnownActiveDownloadsForTests());
+
+            f0.delete();
+            f1.delete();
+            f2.delete();
+        } finally {
+            if (netExecutor != null) {
+                netExecutor.shutdown();
             }
             server.shutdown();
         }

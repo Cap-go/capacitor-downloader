@@ -23,13 +23,16 @@ import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import okhttp3.HttpUrl;
@@ -755,6 +758,536 @@ public class OkHttpDownloadExecutorTest {
         assertTrue(finished.await(20, TimeUnit.SECONDS));
         assertTrue(destination.exists());
         assertArrayEquals(preexisting, java.nio.file.Files.readAllBytes(destination.toPath()));
+    }
+
+    @Test(timeout = 10_000)
+    public void retriesHttp408WithBackoffAndSucceeds() throws Exception {
+        byte[] payload = "recovered-408".getBytes(StandardCharsets.UTF_8);
+        List<Long> backoffsWithRetryAfter = new ArrayList<>();
+        OkHttpDownloadExecutor retryAfterExecutor = createFastRetryExecutor(backoffsWithRetryAfter);
+        File testDir = Files.createTempDirectory(tempDir.toPath(), "retry-408-header-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(408).addHeader("Retry-After", "1"));
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            File destination = new File(testDir, "file.bin");
+            List<Float> progressSamples = Collections.synchronizedList(new ArrayList<>());
+            TransferResult result = runTransfer(
+                retryAfterExecutor,
+                "retry-408-header",
+                server.url("/retry-408-header").toString(),
+                destination,
+                1,
+                progressSamples
+            );
+
+            assertTrue(result.success);
+            assertFalse(result.cancelled);
+            assertNull(result.errorMessage);
+            assertEquals(2, server.getRequestCount());
+            assertEquals(Collections.singletonList(5_000L), backoffsWithRetryAfter);
+            assertTrue("expected progress reset to 0f", progressSamples.contains(0f));
+            assertArrayEquals(payload, Files.readAllBytes(destination.toPath()));
+            assertNoTempFiles(testDir);
+            assertEquals(4, retryAfterExecutor.availableTransferSlots());
+        } finally {
+            deleteRecursively(testDir);
+        }
+
+        // Without Retry-After, OkHttp internally retries a single 408 before surfacing the second 408 to the executor.
+        int requestsBefore = server.getRequestCount();
+        List<Long> backoffsNoHeader = new ArrayList<>();
+        OkHttpDownloadExecutor noHeaderExecutor = createFastRetryExecutor(backoffsNoHeader);
+        File noHeaderDir = Files.createTempDirectory(tempDir.toPath(), "retry-408-plain-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(408));
+            server.enqueue(new MockResponse().setResponseCode(408));
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            File destination = new File(noHeaderDir, "file.bin");
+            List<Float> progressSamples = Collections.synchronizedList(new ArrayList<>());
+            TransferResult result = runTransfer(
+                noHeaderExecutor,
+                "retry-408-plain",
+                server.url("/retry-408-plain").toString(),
+                destination,
+                1,
+                progressSamples
+            );
+
+            assertTrue(result.success);
+            assertFalse(result.cancelled);
+            assertNull(result.errorMessage);
+            assertEquals(3, server.getRequestCount() - requestsBefore);
+            assertEquals(Collections.singletonList(5_000L), backoffsNoHeader);
+            assertTrue("expected progress reset to 0f", progressSamples.contains(0f));
+            assertArrayEquals(payload, Files.readAllBytes(destination.toPath()));
+            assertNoTempFiles(noHeaderDir);
+            assertEquals(4, noHeaderExecutor.availableTransferSlots());
+        } finally {
+            deleteRecursively(noHeaderDir);
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void retriesHttp429WithBackoffAndSucceeds() throws Exception {
+        byte[] payload = "recovered-429".getBytes(StandardCharsets.UTF_8);
+        List<Long> backoffs = new ArrayList<>();
+        OkHttpDownloadExecutor fastExecutor = createFastRetryExecutor(backoffs);
+        File testDir = Files.createTempDirectory(tempDir.toPath(), "retry-429-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(429).setBody("slow down"));
+            server.enqueue(new MockResponse().setResponseCode(429).setBody("still limited"));
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            File destination = new File(testDir, "file.bin");
+            List<Float> progressSamples = Collections.synchronizedList(new ArrayList<>());
+            TransferResult result = runTransfer(
+                fastExecutor,
+                "retry-429",
+                server.url("/retry-429").toString(),
+                destination,
+                2,
+                progressSamples
+            );
+
+            assertTrue(result.success);
+            assertFalse(result.cancelled);
+            assertNull(result.errorMessage);
+            assertEquals(3, server.getRequestCount());
+            assertEquals(Arrays.asList(5_000L, 10_000L), backoffs);
+            assertEquals(2, Collections.frequency(progressSamples, 0f));
+            assertArrayEquals(payload, Files.readAllBytes(destination.toPath()));
+            assertNoTempFiles(testDir);
+            assertEquals(4, fastExecutor.availableTransferSlots());
+        } finally {
+            deleteRecursively(testDir);
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void retriesHttp5xxWithBackoffAndSucceeds() throws Exception {
+        byte[] payload = "recovered-5xx".getBytes(StandardCharsets.UTF_8);
+        List<Long> backoffs = new ArrayList<>();
+        OkHttpDownloadExecutor fastExecutor = createFastRetryExecutor(backoffs);
+        File testDir = Files.createTempDirectory(tempDir.toPath(), "retry-5xx-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(500));
+            server.enqueue(new MockResponse().setResponseCode(502));
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            File destination = new File(testDir, "file.bin");
+            List<Float> progressSamples = Collections.synchronizedList(new ArrayList<>());
+            TransferResult result = runTransfer(
+                fastExecutor,
+                "retry-5xx",
+                server.url("/retry-5xx").toString(),
+                destination,
+                3,
+                progressSamples
+            );
+
+            assertTrue(result.success);
+            assertFalse(result.cancelled);
+            assertNull(result.errorMessage);
+            assertEquals(4, server.getRequestCount());
+            assertEquals(Arrays.asList(5_000L, 10_000L, 15_000L), backoffs);
+            assertEquals(3, Collections.frequency(progressSamples, 0f));
+            assertArrayEquals(payload, Files.readAllBytes(destination.toPath()));
+            assertNoTempFiles(testDir);
+            assertEquals(4, fastExecutor.availableTransferSlots());
+        } finally {
+            deleteRecursively(testDir);
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void exhaustsRetriesOnRetryableHttpStatusesAndPreservesExistingDestination() throws Exception {
+        byte[] preexisting = "keep-existing".getBytes(StandardCharsets.UTF_8);
+        int[][] cases = { { 503, 503, 504 }, { 429, 429, 429 }, { 408, 408, 408 } };
+        for (int[] statuses : cases) {
+            int expectedFinalStatus = statuses[statuses.length - 1];
+            int requestsBefore = server.getRequestCount();
+            List<Long> backoffs = new ArrayList<>();
+            OkHttpDownloadExecutor fastExecutor = createFastRetryExecutor(backoffs);
+            File testDir = Files.createTempDirectory(tempDir.toPath(), "exhaust-" + expectedFinalStatus + "-").toFile();
+            try {
+                for (int status : statuses) {
+                    MockResponse response = new MockResponse().setResponseCode(status);
+                    if (status == 408) {
+                        response.addHeader("Retry-After", "1");
+                    }
+                    server.enqueue(response);
+                }
+
+                File destination = new File(testDir, "existing.bin");
+                Files.write(destination.toPath(), preexisting);
+                TransferResult result = runTransfer(
+                    fastExecutor,
+                    "exhaust-" + expectedFinalStatus,
+                    server.url("/exhaust-" + expectedFinalStatus).toString(),
+                    destination,
+                    2,
+                    new ArrayList<>()
+                );
+
+                assertFalse(result.success);
+                assertFalse(result.cancelled);
+                assertEquals("HTTP " + expectedFinalStatus, result.errorMessage);
+                assertEquals(statuses.length, server.getRequestCount() - requestsBefore);
+                assertEquals(Arrays.asList(5_000L, 10_000L), backoffs);
+                assertArrayEquals(preexisting, Files.readAllBytes(destination.toPath()));
+                assertNoTempFiles(testDir);
+                assertEquals(4, fastExecutor.availableTransferSlots());
+            } finally {
+                deleteRecursively(testDir);
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void failsImmediatelyWithoutRetryingNonRetryable4xx() throws Exception {
+        byte[] trailingPayload = "must-not-fetch".getBytes(StandardCharsets.UTF_8);
+        int[] statuses = { 400, 401, 403, 404 };
+        for (int status : statuses) {
+            int requestsBefore = server.getRequestCount();
+            List<Long> backoffs = new ArrayList<>();
+            OkHttpDownloadExecutor fastExecutor = createFastRetryExecutor(backoffs);
+            File testDir = Files.createTempDirectory(tempDir.toPath(), "fail-" + status + "-").toFile();
+            try {
+                server.enqueue(new MockResponse().setResponseCode(status));
+                server.enqueue(
+                    new MockResponse()
+                        .setBody(new okio.Buffer().write(trailingPayload))
+                        .addHeader("Content-Length", String.valueOf(trailingPayload.length))
+                );
+
+                File destination = new File(testDir, "file.bin");
+                TransferResult result = runTransfer(
+                    fastExecutor,
+                    "fail-" + status,
+                    server.url("/fail-" + status).toString(),
+                    destination,
+                    3,
+                    new ArrayList<>()
+                );
+
+                assertFalse(result.success);
+                assertFalse(result.cancelled);
+                assertEquals("HTTP " + status, result.errorMessage);
+                assertEquals(1, server.getRequestCount() - requestsBefore);
+                assertTrue("expected no backoff sleep for status " + status, backoffs.isEmpty());
+                assertFalse(destination.exists());
+                assertNoTempFiles(testDir);
+                assertEquals(4, fastExecutor.availableTransferSlots());
+                // Drain the unused trailing 200 response so the next status case starts with a clean queue.
+                server.takeRequest(1, TimeUnit.SECONDS);
+                OkHttpClient drainClient = new OkHttpClient();
+                try (Response ignored = drainClient.newCall(new Request.Builder().url(server.url("/drain")).build()).execute()) {
+                    assertEquals(200, ignored.code());
+                }
+                server.takeRequest(1, TimeUnit.SECONDS);
+            } finally {
+                deleteRecursively(testDir);
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void closesRetryableErrorResponseBodyBeforeBackoffAndReusesConnection() throws Exception {
+        byte[] errorBody = "temporary-unavailable".getBytes(StandardCharsets.UTF_8);
+        byte[] payload = "reused-connection".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger idleConnectionsDuringBackoff = new AtomicInteger(-1);
+        AtomicReference<OkHttpDownloadExecutor> executorRef = new AtomicReference<>();
+        OkHttpDownloadExecutor fastExecutor = createTestExecutor((millis) -> {
+            if (idleConnectionsDuringBackoff.get() == -1) {
+                try {
+                    Field field = OkHttpDownloadExecutor.class.getDeclaredField("defaultClient");
+                    field.setAccessible(true);
+                    OkHttpClient client = (OkHttpClient) field.get(executorRef.get());
+                    idleConnectionsDuringBackoff.set(client.connectionPool().idleConnectionCount());
+                } catch (ReflectiveOperationException reflectionError) {
+                    throw new RuntimeException(reflectionError);
+                }
+            }
+        });
+        executorRef.set(fastExecutor);
+
+        File testDir = Files.createTempDirectory(tempDir.toPath(), "close-body-").toFile();
+        try {
+            server.enqueue(
+                new MockResponse()
+                    .setResponseCode(503)
+                    .setBody(new okio.Buffer().write(errorBody))
+                    .addHeader("Content-Length", String.valueOf(errorBody.length))
+            );
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            File destination = new File(testDir, "file.bin");
+            TransferResult result = runTransfer(
+                fastExecutor,
+                "close-body",
+                server.url("/close-body").toString(),
+                destination,
+                1,
+                new ArrayList<>()
+            );
+
+            assertTrue(result.success);
+            assertTrue(
+                "expected pooled idle connection before backoff sleep, got " + idleConnectionsDuringBackoff.get(),
+                idleConnectionsDuringBackoff.get() >= 1
+            );
+            RecordedRequest first = server.takeRequest(5, TimeUnit.SECONDS);
+            RecordedRequest second = server.takeRequest(5, TimeUnit.SECONDS);
+            assertNotNull(first);
+            assertNotNull(second);
+            assertEquals(0, first.getSequenceNumber());
+            assertTrue("expected keep-alive reuse, got sequence " + second.getSequenceNumber(), second.getSequenceNumber() >= 1);
+            assertArrayEquals(payload, Files.readAllBytes(destination.toPath()));
+            assertNoTempFiles(testDir);
+            assertEquals(4, fastExecutor.availableTransferSlots());
+        } finally {
+            deleteRecursively(testDir);
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void cancelDuringRetryableHttpStatusBackoffStopsWithoutRetrying() throws Exception {
+        byte[] payload = "must-not-retry".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch enteredBackoff = new CountDownLatch(1);
+        CountDownLatch allowSleepToProceed = new CountDownLatch(1);
+        OkHttpDownloadExecutor fastExecutor = createTestExecutor((millis) -> {
+            enteredBackoff.countDown();
+            allowSleepToProceed.await(5, TimeUnit.SECONDS);
+        });
+        File testDir = Files.createTempDirectory(tempDir.toPath(), "cancel-backoff-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            String taskId = "cancel-backoff";
+            File destination = new File(testDir, "file.bin");
+            CountDownLatch finished = new CountDownLatch(1);
+            AtomicBoolean success = new AtomicBoolean(true);
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            OkHttpDownloadExecutor.ActiveDownload reservation = fastExecutor.beginTransfer(taskId);
+            assertNotNull(reservation);
+
+            Thread worker = new Thread(() ->
+                fastExecutor.start(
+                    reservation,
+                    server.url("/cancel-backoff").toString(),
+                    destination,
+                    new JSObject(),
+                    "cellular",
+                    2,
+                    null,
+                    (id, progress) -> {},
+                    (id, ok, cancelledFlag, errorMessage) -> {
+                        success.set(ok);
+                        cancelled.set(cancelledFlag);
+                        finished.countDown();
+                    }
+                )
+            );
+            worker.start();
+
+            assertTrue(enteredBackoff.await(5, TimeUnit.SECONDS));
+            assertTrue(fastExecutor.cancel(taskId, destination));
+            allowSleepToProceed.countDown();
+
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+            assertFalse(success.get());
+            assertTrue(cancelled.get());
+            assertEquals(1, server.getRequestCount());
+            assertNoTempFiles(testDir);
+            assertEquals(4, fastExecutor.availableTransferSlots());
+        } finally {
+            allowSleepToProceed.countDown();
+            deleteRecursively(testDir);
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void mixedRetryableHttpStatusAndConnectionFailureShareRetryBudget() throws Exception {
+        byte[] payload = "mixed-recovery".getBytes(StandardCharsets.UTF_8);
+        List<Long> backoffs = new ArrayList<>();
+        OkHttpDownloadExecutor fastExecutor = createFastRetryExecutor(backoffs);
+        File testDir = Files.createTempDirectory(tempDir.toPath(), "mixed-retry-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(
+                new MockResponse()
+                    .setBody(new okio.Buffer().write(payload))
+                    .addHeader("Content-Length", String.valueOf(payload.length))
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+            );
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            File destination = new File(testDir, "file.bin");
+            TransferResult result = runTransfer(
+                fastExecutor,
+                "mixed-retry",
+                server.url("/mixed-retry").toString(),
+                destination,
+                2,
+                new ArrayList<>()
+            );
+
+            assertTrue(result.success);
+            assertFalse(result.cancelled);
+            assertNull(result.errorMessage);
+            assertEquals(3, server.getRequestCount());
+            assertEquals(Arrays.asList(5_000L, 10_000L), backoffs);
+            assertArrayEquals(payload, Files.readAllBytes(destination.toPath()));
+            assertNoTempFiles(testDir);
+            assertEquals(4, fastExecutor.availableTransferSlots());
+        } finally {
+            deleteRecursively(testDir);
+        }
+    }
+
+    @Test(timeout = 20_000)
+    public void retriesHttp503WithDefaultConstructorBackoff() throws Exception {
+        byte[] payload = "real-backoff".getBytes(StandardCharsets.UTF_8);
+        File testDir = Files.createTempDirectory(tempDir.toPath(), "default-backoff-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(
+                new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+            );
+
+            File destination = new File(testDir, "file.bin");
+            long startMs = System.currentTimeMillis();
+            TransferResult result = runTransfer(
+                executor,
+                "default-backoff",
+                server.url("/default-backoff").toString(),
+                destination,
+                1,
+                new ArrayList<>()
+            );
+            long elapsedMs = System.currentTimeMillis() - startMs;
+
+            assertTrue(result.success);
+            assertEquals(2, server.getRequestCount());
+            assertTrue("expected >= 4500ms backoff elapsed, got " + elapsedMs + "ms", elapsedMs >= 4_500L);
+            assertArrayEquals(payload, Files.readAllBytes(destination.toPath()));
+            assertNoTempFiles(testDir);
+            assertEquals(4, executor.availableTransferSlots());
+        } finally {
+            deleteRecursively(testDir);
+        }
+    }
+
+    private OkHttpDownloadExecutor createTestExecutor(OkHttpDownloadExecutor.RetrySleeper sleeper) {
+        Context context = Mockito.mock(Context.class);
+        Mockito.when(context.getApplicationContext()).thenReturn(context);
+        return new OkHttpDownloadExecutor(context, sleeper);
+    }
+
+    private OkHttpDownloadExecutor createFastRetryExecutor(List<Long> backoffTotals) {
+        final int[] lastRequestCount = { -1 };
+        return createTestExecutor((millis) -> {
+            int requestCount = server.getRequestCount();
+            synchronized (backoffTotals) {
+                if (backoffTotals.isEmpty() || requestCount != lastRequestCount[0]) {
+                    lastRequestCount[0] = requestCount;
+                    backoffTotals.add(millis);
+                } else {
+                    int lastIndex = backoffTotals.size() - 1;
+                    backoffTotals.set(lastIndex, backoffTotals.get(lastIndex) + millis);
+                }
+            }
+        });
+    }
+
+    private TransferResult runTransfer(
+        OkHttpDownloadExecutor targetExecutor,
+        String taskId,
+        String url,
+        File destination,
+        int retries,
+        List<Float> progressSamples
+    ) throws InterruptedException {
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(false);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicReference<String> errorMessage = new AtomicReference<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = targetExecutor.beginTransfer(taskId);
+        assertNotNull(reservation);
+        targetExecutor.start(
+            reservation,
+            url,
+            destination,
+            new JSObject(),
+            "cellular",
+            retries,
+            null,
+            (id, progress) -> progressSamples.add(progress),
+            (id, ok, cancelledFlag, error) -> {
+                success.set(ok);
+                cancelled.set(cancelledFlag);
+                errorMessage.set(error);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(15, TimeUnit.SECONDS));
+        return new TransferResult(success.get(), cancelled.get(), errorMessage.get());
+    }
+
+    private static void assertNoTempFiles(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File file : files) {
+            assertFalse("leftover temp file: " + file.getName(), file.getName().endsWith(".capgo-download"));
+        }
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) {
+            return;
+        }
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteRecursively(child);
+            }
+        }
+        file.delete();
+    }
+
+    private static final class TransferResult {
+
+        final boolean success;
+        final boolean cancelled;
+        final String errorMessage;
+
+        TransferResult(boolean success, boolean cancelled, String errorMessage) {
+            this.success = success;
+            this.cancelled = cancelled;
+            this.errorMessage = errorMessage;
+        }
     }
 
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {

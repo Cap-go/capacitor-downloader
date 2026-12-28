@@ -28,6 +28,10 @@ final class DownloadConnectionRetry {
         return Math.min(delay, MAX_RETRY_DELAY_MS);
     }
 
+    static boolean isRetryableHttpStatus(int statusCode) {
+        return statusCode == 408 || statusCode == 429 || (statusCode >= 500 && statusCode <= 599);
+    }
+
     static boolean isRetryableConnectionFailure(IOException error) {
         if (isFilesystemIoMessage(error.getMessage())) {
             return false;

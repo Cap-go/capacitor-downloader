@@ -59,6 +59,7 @@ public class OkHttpDownloadExecutor {
     }
 
     private final OkHttpClient defaultClient;
+    private final RetrySleeper retrySleeper;
     private final Map<String, ActiveDownload> activeDownloads = new ConcurrentHashMap<>();
     private final Semaphore transferSlots = new Semaphore(MAX_CONCURRENT_TRANSFERS, true);
     private final Context context;
@@ -82,9 +83,14 @@ public class OkHttpDownloadExecutor {
     private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
+        this(context, Thread::sleep);
+    }
+
+    OkHttpDownloadExecutor(Context context, RetrySleeper retrySleeper) {
         this.context = context.getApplicationContext();
         this.connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         this.defaultClient = new OkHttpClient.Builder().followRedirects(true).followSslRedirects(false).build();
+        this.retrySleeper = retrySleeper != null ? retrySleeper : Thread::sleep;
     }
 
     public ActiveDownload getActive(String id) {
@@ -174,7 +180,7 @@ public class OkHttpDownloadExecutor {
             File parent = destinationFile.getParentFile();
 
             int retriesRemaining = Math.max(0, maxRetries);
-            int connectionFailureAttempt = 0;
+            int retryAttempt = 0;
 
             attemptLoop: while (true) {
                 File tempFile = null;
@@ -230,6 +236,7 @@ public class OkHttpDownloadExecutor {
                     tempFile = createTempDownloadFile(destinationFile, parent);
                     active.tempFile = tempFile;
 
+                    boolean shouldRetryHttpStatus = false;
                     try (Response response = call.execute()) {
                         if (active.cancelled.get()) {
                             finishCancelled(active, tempFile, id, completionListener);
@@ -240,6 +247,7 @@ public class OkHttpDownloadExecutor {
                             active.state = State.ERROR;
                             active.errorMessage = "HTTPS to HTTP redirect is not allowed";
                             tempFile.delete();
+                            active.tempFile = null;
                             completionListener.onFinished(id, false, false, active.errorMessage);
                             return;
                         }
@@ -249,69 +257,98 @@ public class OkHttpDownloadExecutor {
                             active.state = State.ERROR;
                             active.errorMessage = "Partial content (HTTP 206) is not supported";
                             tempFile.delete();
+                            active.tempFile = null;
                             completionListener.onFinished(id, false, false, active.errorMessage);
                             return;
                         }
 
                         if (!response.isSuccessful()) {
-                            active.state = State.ERROR;
-                            active.errorMessage = "HTTP " + code;
-                            tempFile.delete();
-                            completionListener.onFinished(id, false, false, active.errorMessage);
-                            return;
-                        }
-
-                        ResponseBody body = response.body();
-                        if (body == null) {
-                            active.state = State.ERROR;
-                            active.errorMessage = "Empty response body";
-                            tempFile.delete();
-                            completionListener.onFinished(id, false, false, active.errorMessage);
-                            return;
-                        }
-
-                        long total = DownloadExpectedLength.resolveTotalBytes(response, body, lengthHeader);
-                        active.bytesTotal = total;
-
-                        try (InputStream input = body.byteStream(); FileOutputStream output = new FileOutputStream(tempFile)) {
-                            byte[] buffer = new byte[8192];
-                            long written = 0L;
-                            int read;
-                            int lastReportedPercent = -1;
-                            while ((read = input.read(buffer)) != -1) {
-                                if (active.cancelled.get()) {
-                                    finishCancelled(active, tempFile, id, completionListener);
-                                    return;
-                                }
-                                output.write(buffer, 0, read);
-                                written += read;
-                                active.bytesWritten = written;
-                                if (total > 0) {
-                                    active.progress = Math.min(1f, (float) written / (float) total);
-                                }
-                                int percent = (int) (active.progress * 100f);
-                                if (percent != lastReportedPercent) {
-                                    lastReportedPercent = percent;
-                                    reporter.reportProgress(id, active.progress);
-                                }
+                            if (DownloadConnectionRetry.isRetryableHttpStatus(code) && retriesRemaining > 0) {
+                                shouldRetryHttpStatus = true;
+                            } else {
+                                active.state = State.ERROR;
+                                active.errorMessage = "HTTP " + code;
+                                tempFile.delete();
+                                active.tempFile = null;
+                                completionListener.onFinished(id, false, false, active.errorMessage);
+                                return;
                             }
                         }
 
-                        if (!commitTempToDestination(active, tempFile, destinationFile)) {
-                            finishCancelled(active, tempFile, id, completionListener);
+                        if (!shouldRetryHttpStatus) {
+                            ResponseBody body = response.body();
+                            if (body == null) {
+                                active.state = State.ERROR;
+                                active.errorMessage = "Empty response body";
+                                tempFile.delete();
+                                active.tempFile = null;
+                                completionListener.onFinished(id, false, false, active.errorMessage);
+                                return;
+                            }
+
+                            long total = DownloadExpectedLength.resolveTotalBytes(response, body, lengthHeader);
+                            active.bytesTotal = total;
+
+                            try (InputStream input = body.byteStream(); FileOutputStream output = new FileOutputStream(tempFile)) {
+                                byte[] buffer = new byte[8192];
+                                long written = 0L;
+                                int read;
+                                int lastReportedPercent = -1;
+                                while ((read = input.read(buffer)) != -1) {
+                                    if (active.cancelled.get()) {
+                                        finishCancelled(active, tempFile, id, completionListener);
+                                        return;
+                                    }
+                                    output.write(buffer, 0, read);
+                                    written += read;
+                                    active.bytesWritten = written;
+                                    if (total > 0) {
+                                        active.progress = Math.min(1f, (float) written / (float) total);
+                                    }
+                                    int percent = (int) (active.progress * 100f);
+                                    if (percent != lastReportedPercent) {
+                                        lastReportedPercent = percent;
+                                        reporter.reportProgress(id, active.progress);
+                                    }
+                                }
+                            }
+
+                            if (!commitTempToDestination(active, tempFile, destinationFile)) {
+                                finishCancelled(active, tempFile, id, completionListener);
+                                return;
+                            }
+                            tempFile = null;
+
+                            reporter.reportProgress(id, 1f);
+                            completionListener.onFinished(id, true, false, null);
                             return;
                         }
-                        tempFile = null;
+                    }
 
-                        reporter.reportProgress(id, 1f);
-                        completionListener.onFinished(id, true, false, null);
-                        return;
+                    if (shouldRetryHttpStatus) {
+                        if (tempFile != null && tempFile.exists()) {
+                            tempFile.delete();
+                        }
+                        active.tempFile = null;
+                        active.call = null;
+                        if (active.cancelled.get()) {
+                            active.state = State.CANCELLED;
+                            completionListener.onFinished(id, false, true, null);
+                            return;
+                        }
+                        retryAttempt++;
+                        if (!waitBeforeRetry(active, id, retryAttempt, reporter, completionListener)) {
+                            return;
+                        }
+                        retriesRemaining--;
+                        continue attemptLoop;
                     }
                 } catch (IOException e) {
                     if (tempFile != null && tempFile.exists()) {
                         tempFile.delete();
                     }
                     active.tempFile = null;
+                    active.call = null;
                     if (active.cancelled.get()) {
                         active.state = State.CANCELLED;
                         completionListener.onFinished(id, false, true, null);
@@ -325,30 +362,9 @@ public class OkHttpDownloadExecutor {
                         return;
                     }
                     if (DownloadConnectionRetry.isRetryableConnectionFailure(e) && retriesRemaining > 0) {
-                        connectionFailureAttempt++;
-                        active.bytesWritten = 0L;
-                        active.bytesTotal = 0L;
-                        active.progress = 0f;
-                        reporter.reportProgress(id, 0f);
-                        long delayMs = DownloadConnectionRetry.delayMillisForAttempt(connectionFailureAttempt);
-                        long slept = 0L;
-                        while (slept < delayMs) {
-                            if (active.cancelled.get()) {
-                                active.state = State.CANCELLED;
-                                completionListener.onFinished(id, false, true, null);
-                                return;
-                            }
-                            long slice = Math.min(200L, delayMs - slept);
-                            try {
-                                Thread.sleep(slice);
-                            } catch (InterruptedException interrupted) {
-                                Thread.currentThread().interrupt();
-                                active.state = State.ERROR;
-                                active.errorMessage = "Download interrupted";
-                                completionListener.onFinished(id, false, false, active.errorMessage);
-                                return;
-                            }
-                            slept += slice;
+                        retryAttempt++;
+                        if (!waitBeforeRetry(active, id, retryAttempt, reporter, completionListener)) {
+                            return;
                         }
                         retriesRemaining--;
                         continue attemptLoop;
@@ -665,6 +681,49 @@ public class OkHttpDownloadExecutor {
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         );
+    }
+
+    private boolean waitBeforeRetry(
+        ActiveDownload active,
+        String id,
+        int retryAttempt,
+        ProgressReporter reporter,
+        CompletionListener completionListener
+    ) {
+        active.bytesWritten = 0L;
+        active.bytesTotal = 0L;
+        active.progress = 0f;
+        reporter.reportProgress(id, 0f);
+        long delayMs = DownloadConnectionRetry.delayMillisForAttempt(retryAttempt);
+        long slept = 0L;
+        while (slept < delayMs) {
+            if (active.cancelled.get()) {
+                active.state = State.CANCELLED;
+                completionListener.onFinished(id, false, true, null);
+                return false;
+            }
+            long slice = Math.min(200L, delayMs - slept);
+            try {
+                retrySleeper.sleep(slice);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                active.state = State.ERROR;
+                active.errorMessage = "Download interrupted";
+                completionListener.onFinished(id, false, false, active.errorMessage);
+                return false;
+            }
+            slept += slice;
+        }
+        if (active.cancelled.get()) {
+            active.state = State.CANCELLED;
+            completionListener.onFinished(id, false, true, null);
+            return false;
+        }
+        return true;
+    }
+
+    interface RetrySleeper {
+        void sleep(long millis) throws InterruptedException;
     }
 
     public interface ProgressReporter {

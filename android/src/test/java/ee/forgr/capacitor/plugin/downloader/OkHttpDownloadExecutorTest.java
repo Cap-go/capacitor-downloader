@@ -757,6 +757,177 @@ public class OkHttpDownloadExecutorTest {
         assertArrayEquals(preexisting, java.nio.file.Files.readAllBytes(destination.toPath()));
     }
 
+    @Test(timeout = 30_000)
+    public void cancelIfWaitingDropsQueuedTransferWithoutHittingServerAndLeavesActiveRunning() throws Exception {
+        byte[] payload = "sat-ok".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch slotsOccupied = new CountDownLatch(4);
+        CountDownLatch releaseActive = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger waitingRequestCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getPath();
+                    if ("/wait-4".equals(path)) {
+                        waitingRequestCount.incrementAndGet();
+                        return new MockResponse().setResponseCode(500);
+                    }
+                    if (path != null && path.matches("/wait-[0-3]")) {
+                        slotsOccupied.countDown();
+                        try {
+                            releaseActive.await(15, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return new MockResponse()
+                            .setBody(new okio.Buffer().write(payload))
+                            .addHeader("Content-Length", String.valueOf(payload.length));
+                    }
+                    return new MockResponse().setResponseCode(404);
+                }
+            }
+        );
+
+        java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(5);
+        CountDownLatch waitingDone = new CountDownLatch(1);
+        CountDownLatch activeDone = new CountDownLatch(4);
+        AtomicBoolean waitingCancelled = new AtomicBoolean(false);
+        AtomicBoolean waitingSucceeded = new AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger activeSucceeded = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        for (int index = 0; index < 4; index++) {
+            final int taskIndex = index;
+            String taskId = "wait-" + taskIndex;
+            OkHttpDownloadExecutor.ActiveDownload reservation = executor.beginTransfer(taskId);
+            assertNotNull(reservation);
+            workers.submit(() ->
+                executor.start(
+                    reservation,
+                    server.url("/" + taskId).toString(),
+                    new File(tempDir, taskId + ".bin"),
+                    new JSObject(),
+                    "cellular",
+                    0,
+                    null,
+                    (id, progress) -> {},
+                    (id, ok, cancelled, errorMessage) -> {
+                        if (ok) {
+                            activeSucceeded.incrementAndGet();
+                        }
+                        activeDone.countDown();
+                    }
+                )
+            );
+        }
+
+        assertTrue(slotsOccupied.await(15, TimeUnit.SECONDS));
+        assertEquals(0, executor.availableTransferSlots());
+
+        OkHttpDownloadExecutor.ActiveDownload waitingReservation = executor.beginTransfer("wait-4");
+        assertNotNull(waitingReservation);
+        workers.submit(() ->
+            executor.start(
+                waitingReservation,
+                server.url("/wait-4").toString(),
+                new File(tempDir, "wait-4.bin"),
+                new JSObject(),
+                "cellular",
+                0,
+                null,
+                (id, progress) -> {},
+                (id, ok, cancelled, errorMessage) -> {
+                    waitingSucceeded.set(ok);
+                    waitingCancelled.set(cancelled);
+                    waitingDone.countDown();
+                }
+            )
+        );
+
+        // Wait until the 5th worker has parked inside transferSlots.acquire().
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (waitingReservation.slotWaiterThread == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+        assertNotNull(waitingReservation.slotWaiterThread);
+
+        assertFalse(executor.cancelIfWaiting("wait-0"));
+        assertFalse(executor.cancelIfWaiting("missing-id"));
+        assertTrue(executor.cancelIfWaiting("wait-4"));
+        assertFalse(executor.cancelIfWaiting("wait-4"));
+
+        assertTrue(waitingDone.await(5, TimeUnit.SECONDS));
+        assertTrue(waitingCancelled.get());
+        assertFalse(waitingSucceeded.get());
+        assertEquals(0, waitingRequestCount.get());
+
+        releaseActive.countDown();
+        assertTrue(activeDone.await(15, TimeUnit.SECONDS));
+        assertEquals(4, activeSucceeded.get());
+        assertEquals(4, executor.availableTransferSlots());
+
+        assertFalse(executor.cancelIfWaiting("wait-0"));
+        workers.shutdown();
+        assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+    }
+
+    @Test(timeout = 10_000)
+    public void cancelUnlessCommittedReturnsFalseForDoneAndErrorTransfers() throws Exception {
+        byte[] payload = "done-body".getBytes(StandardCharsets.UTF_8);
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    if ("/done-item".equals(request.getPath())) {
+                        return new MockResponse()
+                            .setBody(new okio.Buffer().write(payload))
+                            .addHeader("Content-Length", String.valueOf(payload.length));
+                    }
+                    if ("/err-item".equals(request.getPath())) {
+                        return new MockResponse().setResponseCode(500);
+                    }
+                    return new MockResponse().setResponseCode(404);
+                }
+            }
+        );
+
+        File doneDest = new File(tempDir, "done-item.bin");
+        CountDownLatch doneFinished = new CountDownLatch(1);
+        OkHttpDownloadExecutor.ActiveDownload doneRes = executor.beginTransfer("done-item");
+        assertNotNull(doneRes);
+        executor.start(
+            doneRes,
+            server.url("/done-item").toString(),
+            doneDest,
+            new JSObject(),
+            "cellular",
+            0,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> doneFinished.countDown()
+        );
+        assertTrue(doneFinished.await(5, TimeUnit.SECONDS));
+        assertFalse(executor.cancelUnlessCommitted("done-item", doneDest));
+        assertTrue(doneDest.exists());
+
+        File errDest = new File(tempDir, "err-item.bin");
+        CountDownLatch errFinished = new CountDownLatch(1);
+        OkHttpDownloadExecutor.ActiveDownload errRes = executor.beginTransfer("err-item");
+        assertNotNull(errRes);
+        executor.start(
+            errRes,
+            server.url("/err-item").toString(),
+            errDest,
+            new JSObject(),
+            "cellular",
+            0,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> errFinished.countDown()
+        );
+        assertTrue(errFinished.await(5, TimeUnit.SECONDS));
+        assertFalse(executor.cancelUnlessCommitted("err-item", errDest));
+    }
+
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {
         server.setDispatcher(
             new Dispatcher() {

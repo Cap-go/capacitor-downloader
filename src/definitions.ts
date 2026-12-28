@@ -357,6 +357,33 @@ export interface DownloadBatchOptions {
 }
 
 /**
+ * Options for cancelling selected files inside a running batch download.
+ */
+export interface CancelFilesOptions {
+  /** Batch download task identifier passed to `download()` */
+  id: string;
+  /**
+   * Zero-based indexes into the batch `files` array to cancel.
+   * When omitted, targets all files in the batch.
+   * Invalid, out-of-range, non-integer, duplicate, or already finished indexes are ignored.
+   */
+  fileIndexes?: number[];
+  /**
+   * When `true`, only cancels files that are still queued/waiting to start transferring,
+   * leaving files already transferring to finish. Defaults to `false`.
+   */
+  onlyWaiting?: boolean;
+}
+
+/**
+ * Result returned when cancelling files in a batch download.
+ */
+export interface CancelFilesResult {
+  /** Sorted unique zero-based file indexes that were cancelled */
+  cancelledIndexes: number[];
+}
+
+/**
  * Capacitor plugin for downloading files with background support.
  * Provides resumable downloads with progress tracking.
  */
@@ -425,6 +452,24 @@ export interface CapacitorDownloaderPlugin {
    * @returns Promise that resolves when stopped
    */
   stop(options: { id: string }): Promise<void>;
+
+  /**
+   * Cancel selected files inside a running batch download without stopping the rest of the batch.
+   *
+   * Supported on Android OkHttp batches. Rejected on iOS, Web, single downloads, and Android DownloadManager batches.
+   *
+   * When `onlyWaiting` is `true`, files already transferring continue to completion and only queued/waiting files are
+   * dropped, allowing a simple pause. When `onlyWaiting` is `false` (default), both waiting and in-flight targeted files
+   * are cancelled. Files that already finished stay on disk and are excluded from `cancelledIndexes`.
+   *
+   * Overall batch progress recalculates across remaining non-cancelled files. If all remaining non-cancelled files have
+   * completed, `downloadCompleted` fires. If every file in the batch is cancelled with none completed, the batch is
+   * torn down without emitting `downloadCompleted` or `downloadFailed`.
+   *
+   * @param options - Batch id, optional file indexes, and waiting-only flag
+   * @returns Promise resolving with the sorted unique indexes that were dropped
+   */
+  cancelFiles(options: CancelFilesOptions): Promise<CancelFilesResult>;
 
   /**
    * Check the current status of a download.

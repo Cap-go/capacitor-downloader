@@ -411,6 +411,30 @@ final class DownloadBatchProgressTests: XCTestCase {
         plugin.tearDownBatchForTests(batchId: "forty-batch")
     }
 
+    func testCancelFilesReportsUnimplementedOnIOS() {
+        let plugin = CapacitorDownloaderPlugin()
+        XCTAssertTrue(plugin.pluginMethods.contains { $0.name == "cancelFiles" })
+
+        let expectation = expectation(description: "cancelFiles unimplemented")
+        guard let call = CAPPluginCall(
+            callbackId: "cancel-files-ios",
+            methodName: "cancelFiles",
+            options: ["id": "batch", "fileIndexes": [0], "onlyWaiting": true],
+            success: { _, _ in
+                XCTFail("cancelFiles should be unimplemented on iOS")
+            },
+            error: { error in
+                XCTAssertEqual(error?.code, "UNIMPLEMENTED")
+                expectation.fulfill()
+            }
+        ) else {
+            XCTFail("failed to create CAPPluginCall")
+            return
+        }
+        plugin.cancelFiles(call)
+        wait(for: [expectation], timeout: 5)
+    }
+
     func testBatchStartupSnapshotHonoursPausedAndCancelled() {
         let store = DownloadBatchStore(defaults: batchDefaults)
         let coordinator = DownloadBatchCoordinator(store: store)

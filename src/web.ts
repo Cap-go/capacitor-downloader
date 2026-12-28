@@ -1,6 +1,13 @@
 import { WebPlugin } from '@capacitor/core';
 
-import type { CapacitorDownloaderPlugin, DownloadBatchOptions, DownloadOptions, DownloadTask } from './definitions';
+import type {
+  CancelFilesOptions,
+  CancelFilesResult,
+  CapacitorDownloaderPlugin,
+  DownloadBatchOptions,
+  DownloadOptions,
+  DownloadTask,
+} from './definitions';
 
 export class CapacitorDownloaderWeb extends WebPlugin implements CapacitorDownloaderPlugin {
   async download(options: DownloadOptions | DownloadBatchOptions): Promise<DownloadTask> {
@@ -32,6 +39,10 @@ export class CapacitorDownloaderWeb extends WebPlugin implements CapacitorDownlo
   }
   async stop(options: { id: string }): Promise<void> {
     console.log('STOP', options.id);
+    throw new Error('Method not implemented.');
+  }
+  async cancelFiles(options: CancelFilesOptions): Promise<CancelFilesResult> {
+    console.log('CANCEL FILES', options);
     throw new Error('Method not implemented.');
   }
   async checkStatus(options: { id: string }): Promise<DownloadTask> {

@@ -192,6 +192,8 @@ await CapacitorDownloader.download({
 
 **`stop()` on a batch:** On iOS, deletes paths recorded by `recordMovedDestination` for that batch (including files that finished before `stop()`). Batch failure alone does not remove those paths. On Android, removes active DownloadManager entries for in-flight children; completed batch files stay on disk.
 
+**`cancelFiles()` on an Android OkHttp batch:** Call `cancelFiles({ id, fileIndexes, onlyWaiting })` to drop selected files from a running OkHttp batch without stopping the rest of the batch. It resolves with `{ cancelledIndexes: number[] }` (sorted unique indexes that were actually dropped). Omit `fileIndexes` to target every file in the batch. Set `onlyWaiting: true` to leave files already transferring to finish and drop only queued/waiting files, which enables a simple pause. Files that already finished stay on disk and are excluded from `cancelledIndexes`. Rejected on iOS, Web, single downloads, and Android DownloadManager batches.
+
 **Pause and resume:** iOS supports `pause()` and `resume()` on the batch id. Android rejects pause and resume for batches and single downloads (use `stop()`).
 
 **Process death:** On Android, batch state is memory-only and is lost when the process is killed. DownloadManager batch work may still finish in the system, but the plugin does not rebuild batch progress. OkHttp batch transfers stop when the process is killed and are not resumed. On iOS, batch metadata is persisted and restored when the plugin loads (`DownloadBatchStore` / `DownloadBatchCoordinator`).
@@ -355,6 +357,7 @@ npx cap sync
 * [`pause(...)`](#pause)
 * [`resume(...)`](#resume)
 * [`stop(...)`](#stop)
+* [`cancelFiles(...)`](#cancelfiles)
 * [`checkStatus(...)`](#checkstatus)
 * [`getFileInfo(...)`](#getfileinfo)
 * [`addListener('downloadProgress', ...)`](#addlistenerdownloadprogress-)
@@ -442,6 +445,33 @@ Stop and cancel a download permanently.
 | Param         | Type                         | Description                               |
 | ------------- | ---------------------------- | ----------------------------------------- |
 | **`options`** | <code>{ id: string; }</code> | - Options containing the download task ID |
+
+--------------------
+
+
+### cancelFiles(...)
+
+```typescript
+cancelFiles(options: CancelFilesOptions) => Promise<CancelFilesResult>
+```
+
+Cancel selected files inside a running batch download without stopping the rest of the batch.
+
+Supported on Android OkHttp batches. Rejected on iOS, Web, single downloads, and Android DownloadManager batches.
+
+When `onlyWaiting` is `true`, files already transferring continue to completion and only queued/waiting files are
+dropped, allowing a simple pause. When `onlyWaiting` is `false` (default), both waiting and in-flight targeted files
+are cancelled. Files that already finished stay on disk and are excluded from `cancelledIndexes`.
+
+Overall batch progress recalculates across remaining non-cancelled files. If all remaining non-cancelled files have
+completed, `downloadCompleted` fires. If every file in the batch is cancelled with none completed, the batch is
+torn down without emitting `downloadCompleted` or `downloadFailed`.
+
+| Param         | Type                                                              | Description                                              |
+| ------------- | ----------------------------------------------------------------- | -------------------------------------------------------- |
+| **`options`** | <code><a href="#cancelfilesoptions">CancelFilesOptions</a></code> | - Batch id, optional file indexes, and waiting-only flag |
+
+**Returns:** <code>Promise&lt;<a href="#cancelfilesresult">CancelFilesResult</a>&gt;</code>
 
 --------------------
 
@@ -650,6 +680,26 @@ One file entry inside a multi-file download batch.
 | ----------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **`url`**         | <code>string</code> | URL of the file to download                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | **`destination`** | <code>string</code> | Local file path where the download will be saved. On Android single-file downloads, relative paths without `androidHttpEngine` behave like earlier releases: every relative path, including `cache/...` and `files/...`, is stored under app external files via DownloadManager. When you set `androidHttpEngine` to `'auto'` or `'okhttp'` on a single download, optional roots apply: - `cache/...` saves under app cache (OkHttp with `'auto'`). - `files/...` saves under app-private internal storage (OkHttp with `'auto'`). - `public-downloads/...` saves to the public Downloads folder (DownloadManager). - Any other relative path saves under app external files (DownloadManager with `'auto'`). Multi-file batches on Android use the same destination rules as single downloads for the batch `androidHttpEngine` value (including extended roots when `'auto'` or `'okhttp'` is set). Since 8.12.0 a batch can use OkHttp when every file resolves to it (for example `cache/...` or `files/...`); a batch that mixes engines is rejected. Absolute paths and `file://` URIs are supported on iOS and on Android single downloads. On iOS (since 8.8.0), optional roots: - `files/...` and `cache/...` stay under Documents as in 8.7.0 (`Documents/files/...`, `Documents/cache/...`). - `private/...` (iOS only) writes under Application Support/CapacitorDownloader/. Path segments containing `..` are rejected. On Android, `private/` is not special (treated as a relative path under app storage). Any other relative path still uses the app Documents directory. |
+
+
+#### CancelFilesResult
+
+Result returned when cancelling files in a batch download.
+
+| Prop                   | Type                  | Description                                               |
+| ---------------------- | --------------------- | --------------------------------------------------------- |
+| **`cancelledIndexes`** | <code>number[]</code> | Sorted unique zero-based file indexes that were cancelled |
+
+
+#### CancelFilesOptions
+
+Options for cancelling selected files inside a running batch download.
+
+| Prop              | Type                  | Description                                                                                                                                                                                      |
+| ----------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **`id`**          | <code>string</code>   | Batch download task identifier passed to `download()`                                                                                                                                            |
+| **`fileIndexes`** | <code>number[]</code> | Zero-based indexes into the batch `files` array to cancel. When omitted, targets all files in the batch. Invalid, out-of-range, non-integer, duplicate, or already finished indexes are ignored. |
+| **`onlyWaiting`** | <code>boolean</code>  | When `true`, only cancels files that are still queued/waiting to start transferring, leaving files already transferring to finish. Defaults to `false`.                                          |
 
 
 #### PluginListenerHandle

@@ -2,7 +2,7 @@
  * Type-level compatibility checks for DownloadOptions and DownloadBatchOptions.
  * Compiled via `bun run check:types`.
  */
-import type { DownloadBatchOptions, DownloadOptions } from './definitions';
+import type { CancelFilesOptions, CancelFilesResult, DownloadBatchOptions, DownloadOptions } from './definitions';
 
 type SingleWithoutId = Omit<DownloadOptions, 'id'>;
 
@@ -43,9 +43,32 @@ const mixedBatchShape = {
   files: [{ url: 'https://example.com/a.zip', destination: 'a.zip' }],
 } satisfies DownloadBatchOptions;
 
+const cancelAllOk: CancelFilesOptions = {
+  id: 'batch',
+};
+
+const cancelWaitingOnlyOk: CancelFilesOptions = {
+  id: 'batch',
+  onlyWaiting: true,
+};
+
+const cancelSelectedOk: CancelFilesOptions = {
+  id: 'batch',
+  fileIndexes: [0, 2],
+  onlyWaiting: false,
+};
+
+const cancelResultOk: CancelFilesResult = {
+  cancelledIndexes: [0, 2],
+};
+
 void mixedSingleShape;
 void mixedBatchShape;
 void readDestination;
 void readUrl;
 void singleOk;
 void batchOk;
+void cancelAllOk;
+void cancelWaitingOnlyOk;
+void cancelSelectedOk;
+void cancelResultOk;

@@ -51,6 +51,7 @@ public class OkHttpDownloadExecutor {
         public volatile File tempFile;
         public volatile File committedDestination;
         public volatile Network boundWifiNetwork;
+        volatile Thread slotWaiterThread;
         public final AtomicBoolean cancelled = new AtomicBoolean(false);
 
         ActiveDownload(String id) {
@@ -149,18 +150,38 @@ public class OkHttpDownloadExecutor {
 
         boolean acquired = false;
         try {
-            transferSlots.acquire();
-            acquired = true;
-
             synchronized (active) {
+                if (active.cancelled.get() || activeDownloads.get(id) != active) {
+                    finishCancelled(active, null, id, completionListener);
+                    return;
+                }
+                active.slotWaiterThread = Thread.currentThread();
+            }
+            try {
+                transferSlots.acquire();
+                acquired = true;
+            } catch (InterruptedException interrupted) {
+                synchronized (active) {
+                    active.slotWaiterThread = null;
+                }
                 if (active.cancelled.get()) {
                     finishCancelled(active, null, id, completionListener);
                     return;
                 }
+                throw interrupted;
+            } finally {
+                synchronized (active) {
+                    active.slotWaiterThread = null;
+                }
             }
-            if (activeDownloads.get(id) != active) {
-                finishCancelled(active, null, id, completionListener);
-                return;
+
+            synchronized (active) {
+                if (active.cancelled.get() || activeDownloads.get(id) != active) {
+                    Thread.interrupted();
+                    finishCancelled(active, null, id, completionListener);
+                    return;
+                }
+                active.state = State.RUNNING;
             }
 
             try {
@@ -222,7 +243,6 @@ public class OkHttpDownloadExecutor {
                         }
                         active.call = call;
                     }
-                    active.state = State.RUNNING;
                     active.bytesWritten = 0L;
                     active.bytesTotal = 0L;
                     active.progress = 0f;
@@ -557,6 +577,25 @@ public class OkHttpDownloadExecutor {
         }
     }
 
+    public boolean cancelIfWaiting(String id) {
+        ActiveDownload active = activeDownloads.get(id);
+        if (active == null) {
+            return false;
+        }
+        synchronized (active) {
+            if (active.state != State.PENDING || active.cancelled.get()) {
+                return false;
+            }
+            active.cancelled.set(true);
+            active.state = State.CANCELLED;
+            if (active.slotWaiterThread != null) {
+                active.slotWaiterThread.interrupt();
+            }
+        }
+        activeDownloads.remove(id, active);
+        return true;
+    }
+
     public boolean cancelUnlessCommitted(String id, File destinationFile) {
         ActiveDownload active = activeDownloads.get(id);
         if (active == null) {
@@ -571,13 +610,17 @@ public class OkHttpDownloadExecutor {
     }
 
     private boolean cancelUnlessCommittedLocked(ActiveDownload active, String id, File destinationFile) {
+        Call call;
         synchronized (active) {
-            if (active.state == State.DONE || active.cancelled.get()) {
+            if (active.state == State.DONE || active.state == State.ERROR || active.state == State.CANCELLED || active.cancelled.get()) {
                 return false;
             }
             active.cancelled.set(true);
+            if (active.slotWaiterThread != null) {
+                active.slotWaiterThread.interrupt();
+            }
+            call = active.call;
         }
-        Call call = active.call;
         if (call != null) {
             call.cancel();
         }
@@ -585,6 +628,7 @@ public class OkHttpDownloadExecutor {
             if (active.state == State.DONE) {
                 return false;
             }
+            active.state = State.CANCELLED;
             File temp = active.tempFile;
             if (temp != null && temp.exists()) {
                 temp.delete();
@@ -606,12 +650,20 @@ public class OkHttpDownloadExecutor {
             }
             return false;
         }
-        active.cancelled.set(true);
-        Call call = active.call;
+        Call call;
+        synchronized (active) {
+            active.cancelled.set(true);
+            if (active.slotWaiterThread != null) {
+                active.slotWaiterThread.interrupt();
+            }
+            call = active.call;
+        }
         if (call != null) {
             call.cancel();
         }
         synchronized (active) {
+            boolean wasDone = active.state == State.DONE;
+            active.state = State.CANCELLED;
             File temp = active.tempFile;
             if (temp != null && temp.exists()) {
                 temp.delete();
@@ -619,7 +671,7 @@ public class OkHttpDownloadExecutor {
             File committed = active.committedDestination;
             if (committed != null && committed.exists()) {
                 committed.delete();
-            } else if (destinationFile != null && destinationFile.exists() && active.state == State.DONE) {
+            } else if (destinationFile != null && destinationFile.exists() && wasDone) {
                 destinationFile.delete();
             }
         }

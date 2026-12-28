@@ -2544,6 +2544,111 @@ public class OkHttpDownloadExecutorTest {
         wifiExecutor.shutdown();
     }
 
+    @Test(timeout = 10_000)
+    public void wifiOnlyMissingNetworkStatePermissionFailsImmediately() throws Exception {
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            // Part 1: immediate SecurityException at start (both sync and parked/async callers).
+            Context immediateContext = Mockito.mock(Context.class);
+            ConnectivityManager immediateCm = Mockito.mock(ConnectivityManager.class);
+            when(immediateContext.getApplicationContext()).thenReturn(immediateContext);
+            when(immediateContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(immediateCm);
+            when(immediateCm.getActiveNetwork()).thenThrow(new SecurityException("Missing android.permission.ACCESS_NETWORK_STATE"));
+
+            OkHttpDownloadExecutor immediateExecutor = new OkHttpDownloadExecutor(immediateContext);
+            for (boolean usePool : new boolean[] { false, true }) {
+                String taskId = usePool ? "perm-fail-async" : "perm-fail-sync";
+                CountDownLatch finished = new CountDownLatch(1);
+                AtomicBoolean okFlag = new AtomicBoolean(true);
+                AtomicReference<String> error = new AtomicReference<>();
+                OkHttpDownloadExecutor.ActiveDownload res = immediateExecutor.beginTransfer(taskId);
+                assertNotNull(res);
+                long startNanos = System.nanoTime();
+                immediateExecutor.start(
+                    res,
+                    server.url("/" + taskId).toString(),
+                    new File(tempDir, taskId + ".bin"),
+                    new JSObject(),
+                    "wifi-only",
+                    2,
+                    5_000L,
+                    null,
+                    (id, progress) -> {},
+                    (id, ok, cancelled, errorMessage) -> {
+                        okFlag.set(ok);
+                        error.set(errorMessage);
+                        finished.countDown();
+                    },
+                    usePool ? pool : null
+                );
+                assertTrue(finished.await(5, TimeUnit.SECONDS));
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                assertFalse(okFlag.get());
+                assertNotNull(error.get());
+                assertTrue("expected ACCESS_NETWORK_STATE error, got " + error.get(), error.get().contains("ACCESS_NETWORK_STATE"));
+                assertTrue("expected immediate failure (<500ms), got " + elapsedMs + "ms", elapsedMs < 500L);
+                assertEquals(0, immediateExecutor.parkedTransferCount());
+                assertFalse(immediateExecutor.hasActiveSharedWifiPollForTests());
+                assertEquals(4, immediateExecutor.availableTransferSlots());
+            }
+            immediateExecutor.shutdown();
+
+            // Part 2: SecurityException thrown during shared poll after transfer has parked.
+            Context pollContext = Mockito.mock(Context.class);
+            ConnectivityManager pollCm = Mockito.mock(ConnectivityManager.class);
+            Network cellular = Mockito.mock(Network.class);
+            NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+            java.util.concurrent.atomic.AtomicInteger pollCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+            when(pollContext.getApplicationContext()).thenReturn(pollContext);
+            when(pollContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(pollCm);
+            when(pollCm.getActiveNetwork()).thenAnswer((invocation) -> {
+                if (pollCalls.incrementAndGet() <= 2) {
+                    return cellular;
+                }
+                throw new SecurityException("Missing android.permission.ACCESS_NETWORK_STATE");
+            });
+            when(pollCm.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+            when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+            when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+            OkHttpDownloadExecutor pollExecutor = new OkHttpDownloadExecutor(pollContext);
+            CountDownLatch pollFinished = new CountDownLatch(1);
+            AtomicBoolean pollOk = new AtomicBoolean(true);
+            AtomicReference<String> pollError = new AtomicReference<>();
+            OkHttpDownloadExecutor.ActiveDownload pollRes = pollExecutor.beginTransfer("perm-fail-poll");
+            assertNotNull(pollRes);
+            long pollStartNanos = System.nanoTime();
+            pollExecutor.start(
+                pollRes,
+                server.url("/perm-fail-poll").toString(),
+                new File(tempDir, "perm-fail-poll.bin"),
+                new JSObject(),
+                "wifi-only",
+                2,
+                5_000L,
+                null,
+                (id, progress) -> {},
+                (id, ok, cancelled, errorMessage) -> {
+                    pollOk.set(ok);
+                    pollError.set(errorMessage);
+                    pollFinished.countDown();
+                },
+                pool
+            );
+            assertTrue(pollFinished.await(5, TimeUnit.SECONDS));
+            long pollElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pollStartNanos);
+            assertFalse(pollOk.get());
+            assertNotNull(pollError.get());
+            assertTrue("expected ACCESS_NETWORK_STATE error, got " + pollError.get(), pollError.get().contains("ACCESS_NETWORK_STATE"));
+            assertTrue("expected prompt poll failure (<500ms), got " + pollElapsedMs + "ms", pollElapsedMs < 500L);
+            assertEquals(0, pollExecutor.parkedTransferCount());
+            assertFalse(pollExecutor.hasActiveSharedWifiPollForTests());
+            pollExecutor.shutdown();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {
         server.setDispatcher(
             new Dispatcher() {

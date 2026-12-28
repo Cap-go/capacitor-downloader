@@ -33,6 +33,7 @@ public class OkHttpDownloadForegroundServiceTest {
         assertTrue(xml.contains("android:foregroundServiceType=\"dataSync\""));
         assertTrue(xml.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC"));
         assertTrue(xml.contains(OkHttpDownloadForegroundService.class.getName()));
+        assertTrue(xml.contains("android.permission.ACCESS_NETWORK_STATE"));
         assertTrue(xml.contains("android.permission.POST_NOTIFICATIONS"));
     }
 }

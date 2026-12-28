@@ -399,49 +399,54 @@ public class OkHttpDownloadExecutor {
 
             Network wifiNetwork = null;
             if ("wifi-only".equals(session.network)) {
-                wifiNetwork = findUsableWifiNetworkImmediate();
-                if (wifiNetwork == null) {
-                    if (session.shouldWaitForWifi) {
-                        long remainingWaitNanos = session.remainingNetworkWaitNanos();
-                        if (remainingWaitNanos <= 0L) {
-                            failWithError(active, wifiTimeoutMessage(), completionListener);
-                            return;
+                try {
+                    wifiNetwork = findUsableWifiNetworkImmediate();
+                    if (wifiNetwork == null) {
+                        if (session.shouldWaitForWifi) {
+                            long remainingWaitNanos = session.remainingNetworkWaitNanos();
+                            if (remainingWaitNanos <= 0L) {
+                                failWithError(active, wifiTimeoutMessage(), completionListener);
+                                return;
+                            }
+                            if (session.resubmitExecutor != null) {
+                                parkForWifi(session, remainingWaitNanos);
+                                return;
+                            }
+                            long waitStartNanos = System.nanoTime();
+                            wifiNetwork = waitForWifiNetworkSync(active, remainingWaitNanos);
+                            session.addNetworkWaitNanos(System.nanoTime() - waitStartNanos);
+                        } else {
+                            wifiNetwork = findWifiNetworkLegacyDiscovery();
                         }
-                        if (session.resubmitExecutor != null) {
-                            parkForWifi(session, remainingWaitNanos);
-                            return;
-                        }
-                        long waitStartNanos = System.nanoTime();
-                        wifiNetwork = waitForWifiNetworkSync(active, remainingWaitNanos);
-                        session.addNetworkWaitNanos(System.nanoTime() - waitStartNanos);
-                    } else {
-                        wifiNetwork = findWifiNetworkLegacyDiscovery();
                     }
-                }
-                if (active.cancelled.get() || activeDownloads.get(id) != active) {
-                    finishCancelled(active, null, id, completionListener);
-                    return;
-                }
-                if (Thread.currentThread().isInterrupted()) {
-                    failWithError(active, "Download interrupted", completionListener);
-                    return;
-                }
-                if (shutdown) {
-                    failWithError(active, "Download manager is shutting down", completionListener);
-                    return;
-                }
-                if (wifiNetwork == null || !isWifiNetworkUsable(wifiNetwork)) {
-                    if (session.shouldWaitForWifi && session.remainingNetworkWaitNanos() > 0L) {
-                        if (!pauseAfterWifiFlap(session)) {
-                            return;
-                        }
-                        continue attemptLoop;
+                    if (active.cancelled.get() || activeDownloads.get(id) != active) {
+                        finishCancelled(active, null, id, completionListener);
+                        return;
                     }
-                    failWithError(
-                        active,
-                        session.shouldWaitForWifi ? wifiTimeoutMessage() : "Wi-Fi required for this download",
-                        completionListener
-                    );
+                    if (Thread.currentThread().isInterrupted()) {
+                        failWithError(active, "Download interrupted", completionListener);
+                        return;
+                    }
+                    if (shutdown) {
+                        failWithError(active, "Download manager is shutting down", completionListener);
+                        return;
+                    }
+                    if (wifiNetwork == null || !isWifiNetworkUsable(wifiNetwork)) {
+                        if (session.shouldWaitForWifi && session.remainingNetworkWaitNanos() > 0L) {
+                            if (!pauseAfterWifiFlap(session)) {
+                                return;
+                            }
+                            continue attemptLoop;
+                        }
+                        failWithError(
+                            active,
+                            session.shouldWaitForWifi ? wifiTimeoutMessage() : "Wi-Fi required for this download",
+                            completionListener
+                        );
+                        return;
+                    }
+                } catch (SecurityException securityException) {
+                    failWithError(active, missingNetworkStatePermissionMessage(securityException), completionListener);
                     return;
                 }
             }
@@ -470,7 +475,14 @@ public class OkHttpDownloadExecutor {
 
                 active.httpStatusCode = 0;
                 if ("wifi-only".equals(session.network)) {
-                    if (!isWifiNetworkUsable(wifiNetwork)) {
+                    boolean usable;
+                    try {
+                        usable = isWifiNetworkUsable(wifiNetwork);
+                    } catch (SecurityException securityException) {
+                        failWithError(active, missingNetworkStatePermissionMessage(securityException), completionListener);
+                        return;
+                    }
+                    if (!usable) {
                         resumeAfterWifiFlap = true;
                     } else {
                         active.boundWifiNetwork = wifiNetwork;
@@ -606,9 +618,15 @@ public class OkHttpDownloadExecutor {
                             failWithError(active, message, completionListener);
                             return;
                         }
-                        boolean wifiDropped =
-                            "wifi-only".equals(session.network) &&
-                            (active.boundWifiNetwork == null || !isWifiNetworkUsable(active.boundWifiNetwork));
+                        boolean wifiDropped;
+                        try {
+                            wifiDropped =
+                                "wifi-only".equals(session.network) &&
+                                (active.boundWifiNetwork == null || !isWifiNetworkUsable(active.boundWifiNetwork));
+                        } catch (SecurityException securityException) {
+                            failWithError(active, missingNetworkStatePermissionMessage(securityException), completionListener);
+                            return;
+                        }
                         if ((DownloadConnectionRetry.isRetryableConnectionFailure(e) || wifiDropped) && session.retriesRemaining > 0) {
                             session.connectionFailureAttempt++;
                             session.retriesRemaining--;
@@ -783,8 +801,14 @@ public class OkHttpDownloadExecutor {
             return;
         }
         // Handle Wi-Fi becoming available right between the initial check and callback/park registration.
-        if (findUsableWifiNetworkImmediate() != null) {
-            tryResumeParked(parked);
+        try {
+            if (findUsableWifiNetworkImmediate() != null) {
+                tryResumeParked(parked);
+            }
+        } catch (SecurityException securityException) {
+            if (claimAndRemoveParked(parked)) {
+                failWithError(active, missingNetworkStatePermissionMessage(securityException), session.completionListener);
+            }
         }
     }
 
@@ -920,8 +944,22 @@ public class OkHttpDownloadExecutor {
             if (pollToCancel != null) {
                 pollToCancel.cancel(false);
             }
+        } catch (SecurityException securityException) {
+            failAllParkedWifiTransfers(missingNetworkStatePermissionMessage(securityException));
         } catch (RuntimeException ignored) {
             // Keep the shared poll alive if ConnectivityManager throws transiently.
+        }
+    }
+
+    private void failAllParkedWifiTransfers(String errorMessage) {
+        List<ParkedTransfer> snapshot;
+        synchronized (parkLock) {
+            snapshot = new ArrayList<>(parkedTransfers.values());
+        }
+        for (ParkedTransfer parked : snapshot) {
+            if (parked.waitingForWifi && claimAndRemoveParked(parked)) {
+                failWithError(parked.session.active, errorMessage, parked.session.completionListener);
+            }
         }
     }
 
@@ -939,8 +977,13 @@ public class OkHttpDownloadExecutor {
             return;
         }
         parked.session.totalNetworkWaitConsumedNanos = parked.session.maxNetworkWaitNanos;
-        if (findUsableWifiNetworkImmediate() != null) {
-            resubmitParkedSession(parked.session);
+        try {
+            if (findUsableWifiNetworkImmediate() != null) {
+                resubmitParkedSession(parked.session);
+                return;
+            }
+        } catch (SecurityException securityException) {
+            failWithError(active, missingNetworkStatePermissionMessage(securityException), parked.session.completionListener);
             return;
         }
         failWithError(active, wifiTimeoutMessage(), parked.session.completionListener);
@@ -970,7 +1013,12 @@ public class OkHttpDownloadExecutor {
             }
             snapshot = new ArrayList<>(parkedTransfers.values());
         }
-        if (findUsableWifiNetworkImmediate() == null) {
+        try {
+            if (findUsableWifiNetworkImmediate() == null) {
+                return;
+            }
+        } catch (SecurityException securityException) {
+            failAllParkedWifiTransfers(missingNetworkStatePermissionMessage(securityException));
             return;
         }
         for (ParkedTransfer parked : snapshot) {
@@ -1054,6 +1102,14 @@ public class OkHttpDownloadExecutor {
 
     private static String wifiTimeoutMessage() {
         return "Wi-Fi required for this download (timed out waiting for Wi-Fi)";
+    }
+
+    private static String missingNetworkStatePermissionMessage(SecurityException error) {
+        String message = error != null ? error.getMessage() : null;
+        if (message != null && !message.isEmpty()) {
+            return "Missing ACCESS_NETWORK_STATE permission: " + message;
+        }
+        return "Missing android.permission.ACCESS_NETWORK_STATE permission for wifi-only downloads";
     }
 
     private void failWithError(ActiveDownload active, String errorMessage, CompletionListener completionListener) {
@@ -1163,6 +1219,8 @@ public class OkHttpDownloadExecutor {
             if (activeNetwork != null && isWifiNetworkUsable(activeNetwork)) {
                 return activeNetwork;
             }
+        } catch (SecurityException securityException) {
+            throw securityException;
         } catch (RuntimeException ignored) {
             // Treat transient ConnectivityManager failures as no usable Wi-Fi.
         }
@@ -1427,6 +1485,8 @@ public class OkHttpDownloadExecutor {
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             );
+        } catch (SecurityException securityException) {
+            throw securityException;
         } catch (RuntimeException ignored) {
             return false;
         }

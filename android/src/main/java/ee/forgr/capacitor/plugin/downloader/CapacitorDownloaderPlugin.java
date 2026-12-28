@@ -783,10 +783,20 @@ public class CapacitorDownloaderPlugin extends Plugin {
     ) {
         final String batchId = batch.batchId;
         final boolean willWaitForWifi = retries > 0 && networkWaitTimeoutMs > 0L;
-        if (!willWaitForWifi && !okHttpDownloadExecutor.isWifiSatisfied(network)) {
-            rollbackBatch(batch);
-            call.reject("Wi-Fi required for this download");
-            return;
+        if (!willWaitForWifi) {
+            boolean wifiSatisfied;
+            try {
+                wifiSatisfied = okHttpDownloadExecutor.isWifiSatisfied(network);
+            } catch (SecurityException securityException) {
+                rollbackBatch(batch);
+                call.reject(OkHttpDownloadExecutor.missingNetworkStatePermissionMessage(securityException), securityException);
+                return;
+            }
+            if (!wifiSatisfied) {
+                rollbackBatch(batch);
+                call.reject("Wi-Fi required for this download");
+                return;
+            }
         }
 
         List<OkHttpDownloadExecutor.ActiveDownload> reservations = new ArrayList<>();
@@ -1410,12 +1420,24 @@ public class CapacitorDownloaderPlugin extends Plugin {
                 }
 
                 final boolean willWaitForWifi = retries > 0 && networkWaitTimeoutMs > 0L;
-                if (!willWaitForWifi && !okHttpDownloadExecutor.isWifiSatisfied(network)) {
-                    downloads.remove(id, pendingToken);
-                    okHttpDestinationFiles.remove(id);
-                    removeDownloadNotificationTexts(id, storedGeneration);
-                    call.reject("Wi-Fi required for this download");
-                    return;
+                if (!willWaitForWifi) {
+                    boolean wifiSatisfied;
+                    try {
+                        wifiSatisfied = okHttpDownloadExecutor.isWifiSatisfied(network);
+                    } catch (SecurityException securityException) {
+                        downloads.remove(id, pendingToken);
+                        okHttpDestinationFiles.remove(id);
+                        removeDownloadNotificationTexts(id, storedGeneration);
+                        call.reject(OkHttpDownloadExecutor.missingNetworkStatePermissionMessage(securityException), securityException);
+                        return;
+                    }
+                    if (!wifiSatisfied) {
+                        downloads.remove(id, pendingToken);
+                        okHttpDestinationFiles.remove(id);
+                        removeDownloadNotificationTexts(id, storedGeneration);
+                        call.reject("Wi-Fi required for this download");
+                        return;
+                    }
                 }
 
                 OkHttpDownloadExecutor.ActiveDownload okHttpReservation = okHttpDownloadExecutor.beginTransfer(id);

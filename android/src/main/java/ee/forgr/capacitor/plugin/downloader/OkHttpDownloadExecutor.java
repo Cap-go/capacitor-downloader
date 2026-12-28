@@ -1,6 +1,8 @@
 package ee.forgr.capacitor.plugin.downloader;
 
+import android.Manifest;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -208,7 +210,8 @@ public class OkHttpDownloadExecutor {
     }
 
     OkHttpDownloadExecutor(Context context, OkHttpClient defaultClient, LongSupplier monotonicTimeNs) {
-        this.context = context.getApplicationContext();
+        Context appContext = context.getApplicationContext();
+        this.context = appContext != null ? appContext : context;
         this.connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         this.defaultClient = Objects.requireNonNull(defaultClient, "defaultClient");
         this.monotonicTimeNs = monotonicTimeNs != null ? monotonicTimeNs : System::nanoTime;
@@ -1104,7 +1107,18 @@ public class OkHttpDownloadExecutor {
         return "Wi-Fi required for this download (timed out waiting for Wi-Fi)";
     }
 
-    private static String missingNetworkStatePermissionMessage(SecurityException error) {
+    private boolean isNetworkStatePermissionDenied() {
+        if (context == null) {
+            return false;
+        }
+        try {
+            return context.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE) == PackageManager.PERMISSION_DENIED;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    static String missingNetworkStatePermissionMessage(SecurityException error) {
         String message = error != null ? error.getMessage() : null;
         if (message != null && !message.isEmpty()) {
             return "Missing ACCESS_NETWORK_STATE permission: " + message;
@@ -1220,7 +1234,10 @@ public class OkHttpDownloadExecutor {
                 return activeNetwork;
             }
         } catch (SecurityException securityException) {
-            throw securityException;
+            if (isNetworkStatePermissionDenied()) {
+                throw securityException;
+            }
+            // Android platform bugs can throw SecurityException even when ACCESS_NETWORK_STATE is granted.
         } catch (RuntimeException ignored) {
             // Treat transient ConnectivityManager failures as no usable Wi-Fi.
         }
@@ -1325,6 +1342,12 @@ public class OkHttpDownloadExecutor {
                 connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
                 wifiNetworkCallbackRegistered = true;
                 wifiCallbackBackoffActive = false;
+            } catch (SecurityException securityException) {
+                if (isNetworkStatePermissionDenied()) {
+                    throw securityException;
+                }
+                wifiCallbackBackoffActive = true;
+                wifiCallbackBackoffStartNanos = nowNanos;
             } catch (RuntimeException registrationFailure) {
                 wifiCallbackBackoffActive = true;
                 wifiCallbackBackoffStartNanos = nowNanos;
@@ -1469,6 +1492,11 @@ public class OkHttpDownloadExecutor {
         try {
             Network wifi = resolveWifiNetworkForTransfer(network);
             return wifi != null && isWifiNetworkUsable(wifi);
+        } catch (SecurityException securityException) {
+            if (isNetworkStatePermissionDenied()) {
+                throw securityException;
+            }
+            return false;
         } catch (RuntimeException discoveryFailure) {
             return false;
         }
@@ -1486,7 +1514,10 @@ public class OkHttpDownloadExecutor {
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             );
         } catch (SecurityException securityException) {
-            throw securityException;
+            if (isNetworkStatePermissionDenied()) {
+                throw securityException;
+            }
+            return false;
         } catch (RuntimeException ignored) {
             return false;
         }

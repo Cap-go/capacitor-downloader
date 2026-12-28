@@ -15,8 +15,10 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.Manifest;
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.database.MatrixCursor;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -1035,6 +1037,70 @@ public class CapacitorDownloaderPluginBatchEntryTest {
         plugin.download(badBoolCall);
         Shadows.shadowOf(Looper.getMainLooper()).idle();
         verify(badBoolCall, timeout(5000)).reject(Mockito.eq("continueOnHttpError must be a boolean"), any(IllegalArgumentException.class));
+    }
+
+    @Test
+    public void okHttpWifiOnlyZeroRetriesMissingNetworkStatePermissionRejectsWithActionableError() throws Exception {
+        Context deniedContext = Mockito.mock(Context.class);
+        ConnectivityManager deniedCm = Mockito.mock(ConnectivityManager.class);
+        when(deniedContext.getApplicationContext()).thenReturn(deniedContext);
+        when(deniedContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(deniedCm);
+        when(deniedContext.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE)).thenReturn(PackageManager.PERMISSION_DENIED);
+        when(deniedCm.getActiveNetwork()).thenThrow(new SecurityException("Missing android.permission.ACCESS_NETWORK_STATE"));
+
+        OkHttpDownloadExecutor originalExecutor = (OkHttpDownloadExecutor) getField(plugin, "okHttpDownloadExecutor").get(plugin);
+        OkHttpDownloadExecutor deniedExecutor = new OkHttpDownloadExecutor(deniedContext);
+        setField(plugin, "okHttpDownloadExecutor", deniedExecutor);
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, DownloadBatchState> batches = (Map<String, DownloadBatchState>) getField(plugin, "batches").get(plugin);
+            @SuppressWarnings("unchecked")
+            Map<String, Long> downloads = (Map<String, Long>) getField(plugin, "downloads").get(plugin);
+
+            // Case a: batch with retries = 0.
+            PluginCall batchZeroRetries = buildBatchCallWithDestinations(
+                "batch-perm-zero-retries",
+                new String[] { "files/a.bin" },
+                "okhttp"
+            );
+            when(batchZeroRetries.getString("network")).thenReturn("wifi-only");
+            when(batchZeroRetries.getInt("retries")).thenReturn(0);
+            plugin.download(batchZeroRetries);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(batchZeroRetries, timeout(5000)).reject(Mockito.contains("ACCESS_NETWORK_STATE"), any(SecurityException.class));
+            assertFalse(batches.containsKey("batch-perm-zero-retries"));
+
+            // Case b: batch with retries = 2 and networkWaitTimeoutMs = 0.
+            PluginCall batchZeroTimeout = buildBatchCallWithDestinations(
+                "batch-perm-zero-timeout",
+                new String[] { "files/b.bin" },
+                "okhttp"
+            );
+            when(batchZeroTimeout.getString("network")).thenReturn("wifi-only");
+            when(batchZeroTimeout.getInt("retries")).thenReturn(2);
+            when(batchZeroTimeout.getData()).thenReturn(new JSObject("{\"networkWaitTimeoutMs\": 0}"));
+            plugin.download(batchZeroTimeout);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(batchZeroTimeout, timeout(5000)).reject(Mockito.contains("ACCESS_NETWORK_STATE"), any(SecurityException.class));
+            assertFalse(batches.containsKey("batch-perm-zero-timeout"));
+
+            // Case c: single OkHttp download with retries = 0.
+            PluginCall singleCall = Mockito.mock(PluginCall.class);
+            when(singleCall.getString("id")).thenReturn("single-perm-zero");
+            when(singleCall.getString("url")).thenReturn("https://example.com/file.bin");
+            when(singleCall.getString("destination")).thenReturn("files/single-perm.bin");
+            when(singleCall.getString("androidHttpEngine")).thenReturn("okhttp");
+            when(singleCall.getString("network")).thenReturn("wifi-only");
+            when(singleCall.getString("notification")).thenReturn("hidden");
+            when(singleCall.getInt("retries")).thenReturn(0);
+            plugin.download(singleCall);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            verify(singleCall, timeout(5000)).reject(Mockito.contains("ACCESS_NETWORK_STATE"), any(SecurityException.class));
+            assertFalse(downloads.containsKey("single-perm-zero"));
+        } finally {
+            setField(plugin, "okHttpDownloadExecutor", originalExecutor);
+            deniedExecutor.shutdown();
+        }
     }
 
     private static boolean hasProgressAtOne(List<RecordedEvent> progressEvents) {

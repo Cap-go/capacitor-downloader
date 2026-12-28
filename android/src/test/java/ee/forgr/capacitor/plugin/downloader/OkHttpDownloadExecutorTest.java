@@ -12,7 +12,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.Manifest;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -2553,9 +2555,19 @@ public class OkHttpDownloadExecutorTest {
             ConnectivityManager immediateCm = Mockito.mock(ConnectivityManager.class);
             when(immediateContext.getApplicationContext()).thenReturn(immediateContext);
             when(immediateContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(immediateCm);
+            when(immediateContext.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE)).thenReturn(
+                PackageManager.PERMISSION_DENIED
+            );
             when(immediateCm.getActiveNetwork()).thenThrow(new SecurityException("Missing android.permission.ACCESS_NETWORK_STATE"));
 
             OkHttpDownloadExecutor immediateExecutor = new OkHttpDownloadExecutor(immediateContext);
+            boolean isWifiSatisfiedThrew = false;
+            try {
+                immediateExecutor.isWifiSatisfied("wifi-only");
+            } catch (SecurityException expected) {
+                isWifiSatisfiedThrew = true;
+            }
+            assertTrue("expected isWifiSatisfied to rethrow SecurityException when permission denied", isWifiSatisfiedThrew);
             for (boolean usePool : new boolean[] { false, true }) {
                 String taskId = usePool ? "perm-fail-async" : "perm-fail-sync";
                 CountDownLatch finished = new CountDownLatch(1);
@@ -2601,6 +2613,7 @@ public class OkHttpDownloadExecutorTest {
             java.util.concurrent.atomic.AtomicInteger pollCalls = new java.util.concurrent.atomic.AtomicInteger(0);
             when(pollContext.getApplicationContext()).thenReturn(pollContext);
             when(pollContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(pollCm);
+            when(pollContext.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE)).thenReturn(PackageManager.PERMISSION_DENIED);
             when(pollCm.getActiveNetwork()).thenAnswer((invocation) -> {
                 if (pollCalls.incrementAndGet() <= 2) {
                     return cellular;
@@ -2645,6 +2658,88 @@ public class OkHttpDownloadExecutorTest {
             assertFalse(pollExecutor.hasActiveSharedWifiPollForTests());
             pollExecutor.shutdown();
         } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void wifiOnlyTransientSecurityExceptionWhenPermissionGrantedRecovers() throws Exception {
+        byte[] payload = "recovered-after-platform-security-exception".getBytes(StandardCharsets.UTF_8);
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    return new MockResponse().setResponseCode(200).setBody(new okio.Buffer().write(payload));
+                }
+            }
+        );
+
+        Context grantedContext = Mockito.mock(Context.class);
+        ConnectivityManager grantedCm = Mockito.mock(ConnectivityManager.class);
+        Network wifi = Mockito.mock(Network.class);
+        NetworkCapabilities wifiCaps = Mockito.mock(NetworkCapabilities.class);
+        java.util.concurrent.atomic.AtomicInteger activeNetworkCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger capCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        when(grantedContext.getApplicationContext()).thenReturn(grantedContext);
+        when(grantedContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(grantedCm);
+        when(grantedContext.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE)).thenReturn(PackageManager.PERMISSION_GRANTED);
+        when(grantedCm.getActiveNetwork()).thenAnswer((invocation) -> {
+            if (activeNetworkCalls.incrementAndGet() <= 3) {
+                throw new SecurityException("Package android does not belong to uid");
+            }
+            return wifi;
+        });
+        when(grantedCm.getNetworkCapabilities(wifi)).thenAnswer((invocation) -> {
+            if (capCalls.incrementAndGet() == 1) {
+                throw new SecurityException("Package android does not belong to uid");
+            }
+            return wifiCaps;
+        });
+        when(wifiCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+        when(wifiCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        Mockito.doAnswer((invocation) -> null)
+            .when(wifi)
+            .bindSocket(ArgumentMatchers.any(Socket.class));
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        OkHttpDownloadExecutor grantedExecutor = new OkHttpDownloadExecutor(grantedContext);
+        try {
+            assertFalse(grantedExecutor.isWifiSatisfied("wifi-only"));
+
+            File destination = new File(tempDir, "granted-sec-exc.bin");
+            CountDownLatch finished = new CountDownLatch(1);
+            AtomicBoolean okFlag = new AtomicBoolean(false);
+            AtomicReference<String> error = new AtomicReference<>();
+            OkHttpDownloadExecutor.ActiveDownload res = grantedExecutor.beginTransfer("granted-sec-exc");
+            assertNotNull(res);
+            grantedExecutor.start(
+                res,
+                server.url("/granted-sec-exc").toString(),
+                destination,
+                new JSObject(),
+                "wifi-only",
+                2,
+                5_000L,
+                null,
+                (id, progress) -> {},
+                (id, ok, cancelled, errorMessage) -> {
+                    okFlag.set(ok);
+                    error.set(errorMessage);
+                    finished.countDown();
+                },
+                pool
+            );
+
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+            assertTrue("expected transient SecurityException recovery, error=" + error.get(), okFlag.get());
+            assertNull(error.get());
+            assertArrayEquals(payload, java.nio.file.Files.readAllBytes(destination.toPath()));
+            assertEquals(0, grantedExecutor.parkedTransferCount());
+            assertFalse(grantedExecutor.hasActiveSharedWifiPollForTests());
+            assertEquals(4, grantedExecutor.availableTransferSlots());
+        } finally {
+            grantedExecutor.shutdown();
             pool.shutdownNow();
         }
     }

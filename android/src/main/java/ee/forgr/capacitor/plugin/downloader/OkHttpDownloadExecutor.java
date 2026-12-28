@@ -149,6 +149,7 @@ public class OkHttpDownloadExecutor {
     private final Map<String, ParkedTransfer> parkedTransfers = new ConcurrentHashMap<>();
     private final Object parkLock = new Object();
     private ScheduledFuture<?> sharedWifiPollFuture;
+    private long sharedWifiPollIntervalMs;
     private final ScheduledThreadPoolExecutor wifiWaitScheduler;
     private final Semaphore transferSlots = new Semaphore(MAX_CONCURRENT_TRANSFERS, true);
     private final Context context;
@@ -246,6 +247,12 @@ public class OkHttpDownloadExecutor {
     boolean hasActiveSharedWifiPollForTests() {
         synchronized (parkLock) {
             return sharedWifiPollFuture != null;
+        }
+    }
+
+    long sharedWifiPollIntervalMsForTests() {
+        synchronized (parkLock) {
+            return sharedWifiPollIntervalMs;
         }
     }
 
@@ -750,7 +757,7 @@ public class OkHttpDownloadExecutor {
                         TimeUnit.MILLISECONDS
                     );
                     parkedTransfers.put(active.id, parked);
-                    ensureSharedWifiPollLocked();
+                    pollToCancel = ensureSharedWifiPollLocked();
                 } catch (RejectedExecutionException ignored) {
                     rejected = true;
                     parked.claimed.set(true);
@@ -816,25 +823,44 @@ public class OkHttpDownloadExecutor {
         }
     }
 
-    private void ensureSharedWifiPollLocked() {
-        if (shutdown || sharedWifiPollFuture != null) {
-            return;
+    private boolean hasWaitingWifiTransfersLocked() {
+        for (ParkedTransfer entry : parkedTransfers.values()) {
+            if (entry.waitingForWifi) {
+                return true;
+            }
         }
-        long pollMs = wifiNetworkCallbackRegistered ? WIFI_WAIT_CALLBACK_POLL_MS : WIFI_DISCOVERY_POLL_MS;
-        sharedWifiPollFuture = wifiWaitScheduler.scheduleWithFixedDelay(this::pollSharedWifi, pollMs, pollMs, TimeUnit.MILLISECONDS);
+        return false;
+    }
+
+    private ScheduledFuture<?> ensureSharedWifiPollLocked() {
+        if (shutdown) {
+            return null;
+        }
+        long desiredPollMs = wifiNetworkCallbackRegistered ? WIFI_WAIT_CALLBACK_POLL_MS : WIFI_DISCOVERY_POLL_MS;
+        if (sharedWifiPollFuture != null && sharedWifiPollIntervalMs == desiredPollMs) {
+            return null;
+        }
+        ScheduledFuture<?> previous = sharedWifiPollFuture;
+        sharedWifiPollIntervalMs = desiredPollMs;
+        sharedWifiPollFuture = wifiWaitScheduler.scheduleWithFixedDelay(
+            this::pollSharedWifi,
+            desiredPollMs,
+            desiredPollMs,
+            TimeUnit.MILLISECONDS
+        );
+        return previous;
     }
 
     private ScheduledFuture<?> stopSharedWifiPollIfIdleLocked() {
         if (sharedWifiPollFuture == null) {
             return null;
         }
-        for (ParkedTransfer entry : parkedTransfers.values()) {
-            if (entry.waitingForWifi) {
-                return null;
-            }
+        if (hasWaitingWifiTransfersLocked()) {
+            return null;
         }
         ScheduledFuture<?> toCancel = sharedWifiPollFuture;
         sharedWifiPollFuture = null;
+        sharedWifiPollIntervalMs = 0L;
         return toCancel;
     }
 
@@ -860,34 +886,42 @@ public class OkHttpDownloadExecutor {
     }
 
     private void pollSharedWifi() {
-        if (shutdown) {
-            return;
-        }
-        List<ParkedTransfer> snapshot;
-        synchronized (parkLock) {
-            snapshot = new ArrayList<>(parkedTransfers.values());
-        }
-        for (ParkedTransfer parked : snapshot) {
-            if (!parked.waitingForWifi) {
-                continue;
+        try {
+            if (shutdown) {
+                return;
             }
-            ActiveDownload active = parked.session.active;
-            if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
-                cancelParkedEntry(parked, true);
+            List<ParkedTransfer> snapshot;
+            synchronized (parkLock) {
+                snapshot = new ArrayList<>(parkedTransfers.values());
             }
-        }
-        if (!wifiNetworkCallbackRegistered) {
-            ensureWifiNetworkCallback();
-        }
-        if (findUsableWifiNetworkImmediate() != null) {
-            wakeParkedWifiTransfers();
-        }
-        ScheduledFuture<?> pollToCancel;
-        synchronized (parkLock) {
-            pollToCancel = stopSharedWifiPollIfIdleLocked();
-        }
-        if (pollToCancel != null) {
-            pollToCancel.cancel(false);
+            for (ParkedTransfer parked : snapshot) {
+                if (!parked.waitingForWifi) {
+                    continue;
+                }
+                ActiveDownload active = parked.session.active;
+                if (active.cancelled.get() || activeDownloads.get(active.id) != active) {
+                    cancelParkedEntry(parked, true);
+                }
+            }
+            if (!wifiNetworkCallbackRegistered) {
+                ensureWifiNetworkCallback();
+            }
+            if (findUsableWifiNetworkImmediate() != null) {
+                wakeParkedWifiTransfers();
+            }
+            ScheduledFuture<?> pollToCancel = null;
+            synchronized (parkLock) {
+                if (!hasWaitingWifiTransfersLocked()) {
+                    pollToCancel = stopSharedWifiPollIfIdleLocked();
+                } else if (!shutdown && sharedWifiPollFuture != null) {
+                    pollToCancel = ensureSharedWifiPollLocked();
+                }
+            }
+            if (pollToCancel != null) {
+                pollToCancel.cancel(false);
+            }
+        } catch (RuntimeException ignored) {
+            // Keep the shared poll alive if ConnectivityManager throws transiently.
         }
     }
 
@@ -1124,9 +1158,13 @@ public class OkHttpDownloadExecutor {
         if (shutdown || connectivityManager == null) {
             return null;
         }
-        Network activeNetwork = connectivityManager.getActiveNetwork();
-        if (activeNetwork != null && isWifiNetworkUsable(activeNetwork)) {
-            return activeNetwork;
+        try {
+            Network activeNetwork = connectivityManager.getActiveNetwork();
+            if (activeNetwork != null && isWifiNetworkUsable(activeNetwork)) {
+                return activeNetwork;
+            }
+        } catch (RuntimeException ignored) {
+            // Treat transient ConnectivityManager failures as no usable Wi-Fi.
         }
         return firstUsableTrackedWifiNetwork();
     }
@@ -1160,9 +1198,9 @@ public class OkHttpDownloadExecutor {
             if (shutdown || (active != null && active.cancelled.get())) {
                 return null;
             }
-            Network activeNetwork = connectivityManager.getActiveNetwork();
-            if (activeNetwork != null && isWifiNetworkUsable(activeNetwork)) {
-                return activeNetwork;
+            Network usable = findUsableWifiNetworkImmediate();
+            if (usable != null) {
+                return usable;
             }
             if (!wifiNetworkCallbackRegistered) {
                 ensureWifiNetworkCallback();
@@ -1253,6 +1291,7 @@ public class OkHttpDownloadExecutor {
             drained = new ArrayList<>(parkedTransfers.values());
             pollToCancel = sharedWifiPollFuture;
             sharedWifiPollFuture = null;
+            sharedWifiPollIntervalMs = 0L;
         }
         if (pollToCancel != null) {
             pollToCancel.cancel(false);
@@ -1381,12 +1420,16 @@ public class OkHttpDownloadExecutor {
         if (connectivityManager == null || network == null) {
             return false;
         }
-        NetworkCapabilities capabilities = connectivityManager.getNetworkCapabilities(network);
-        return (
-            capabilities != null &&
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        );
+        try {
+            NetworkCapabilities capabilities = connectivityManager.getNetworkCapabilities(network);
+            return (
+                capabilities != null &&
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            );
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     public interface ProgressReporter {

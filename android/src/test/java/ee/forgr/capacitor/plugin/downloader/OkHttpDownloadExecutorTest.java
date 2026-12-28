@@ -2395,6 +2395,155 @@ public class OkHttpDownloadExecutorTest {
         wifiExecutor.shutdown();
     }
 
+    @Test(timeout = 10_000)
+    public void sharedWifiPollAndTimeoutSurviveConnectivityManagerRuntimeException() throws Exception {
+        byte[] payload = "cm-recovered".getBytes(StandardCharsets.UTF_8);
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        // Part 1: transient RuntimeException recovers when ConnectivityManager returns usable Wi-Fi.
+        Context recoveringContext = Mockito.mock(Context.class);
+        ConnectivityManager recoveringCm = Mockito.mock(ConnectivityManager.class);
+        Network wifi = Mockito.mock(Network.class);
+        NetworkCapabilities wifiCaps = Mockito.mock(NetworkCapabilities.class);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger(0);
+        when(recoveringContext.getApplicationContext()).thenReturn(recoveringContext);
+        when(recoveringContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(recoveringCm);
+        when(recoveringCm.getActiveNetwork()).thenAnswer((invocation) -> {
+            if (calls.incrementAndGet() <= 3) {
+                throw new RuntimeException("binder dead");
+            }
+            return wifi;
+        });
+        when(recoveringCm.getNetworkCapabilities(wifi)).thenReturn(wifiCaps);
+        when(wifiCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+        when(wifiCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        Mockito.doAnswer((invocation) -> null)
+            .when(wifi)
+            .bindSocket(ArgumentMatchers.any(Socket.class));
+
+        OkHttpDownloadExecutor recoveringExecutor = new OkHttpDownloadExecutor(recoveringContext);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        CountDownLatch recovered = new CountDownLatch(1);
+        AtomicBoolean recoverOk = new AtomicBoolean(false);
+        OkHttpDownloadExecutor.ActiveDownload recoverRes = recoveringExecutor.beginTransfer("cm-recover");
+        assertNotNull(recoverRes);
+        recoveringExecutor.start(
+            recoverRes,
+            server.url("/cm-recover").toString(),
+            new File(tempDir, "cm-recover.bin"),
+            new JSObject(),
+            "wifi-only",
+            1,
+            3_000L,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> {
+                recoverOk.set(ok);
+                recovered.countDown();
+            },
+            pool
+        );
+        assertTrue(recovered.await(5, TimeUnit.SECONDS));
+        assertTrue(recoverOk.get());
+        assertEquals(0, recoveringExecutor.parkedTransferCount());
+        assertFalse(recoveringExecutor.hasActiveSharedWifiPollForTests());
+        recoveringExecutor.shutdown();
+
+        // Part 2: persistent RuntimeException times out cleanly instead of hanging.
+        Context failingContext = Mockito.mock(Context.class);
+        ConnectivityManager failingCm = Mockito.mock(ConnectivityManager.class);
+        when(failingContext.getApplicationContext()).thenReturn(failingContext);
+        when(failingContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(failingCm);
+        when(failingCm.getActiveNetwork()).thenThrow(new RuntimeException("binder dead"));
+
+        OkHttpDownloadExecutor failingExecutor = new OkHttpDownloadExecutor(failingContext);
+        CountDownLatch timedOut = new CountDownLatch(1);
+        AtomicBoolean timeoutOk = new AtomicBoolean(true);
+        AtomicReference<String> timeoutError = new AtomicReference<>();
+        OkHttpDownloadExecutor.ActiveDownload timeoutRes = failingExecutor.beginTransfer("cm-timeout");
+        assertNotNull(timeoutRes);
+        failingExecutor.start(
+            timeoutRes,
+            server.url("/cm-timeout").toString(),
+            new File(tempDir, "cm-timeout.bin"),
+            new JSObject(),
+            "wifi-only",
+            1,
+            150L,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> {
+                timeoutOk.set(ok);
+                timeoutError.set(errorMessage);
+                timedOut.countDown();
+            },
+            pool
+        );
+        assertTrue(timedOut.await(5, TimeUnit.SECONDS));
+        assertFalse(timeoutOk.get());
+        assertEquals("Wi-Fi required for this download (timed out waiting for Wi-Fi)", timeoutError.get());
+        assertEquals(0, failingExecutor.parkedTransferCount());
+        assertFalse(failingExecutor.hasActiveSharedWifiPollForTests());
+        failingExecutor.shutdown();
+        pool.shutdownNow();
+    }
+
+    @Test(timeout = 10_000)
+    public void sharedWifiPollSlowsDownWhenNetworkCallbackRegistersLate() throws Exception {
+        Context context = Mockito.mock(Context.class);
+        ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+        Network cellular = Mockito.mock(Network.class);
+        NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        when(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+        when(connectivityManager.getActiveNetwork()).thenReturn(cellular);
+        when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+        when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+        OkHttpDownloadExecutor wifiExecutor = new OkHttpDownloadExecutor(context);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        CountDownLatch cancelledLatch = new CountDownLatch(1);
+        OkHttpDownloadExecutor.ActiveDownload reservation = wifiExecutor.beginTransfer("late-callback-poll");
+        assertNotNull(reservation);
+        wifiExecutor.start(
+            reservation,
+            server.url("/late-callback").toString(),
+            new File(tempDir, "late-callback.bin"),
+            new JSObject(),
+            "wifi-only",
+            1,
+            5_000L,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> {
+                if (cancelled) {
+                    cancelledLatch.countDown();
+                }
+            },
+            pool
+        );
+
+        assertEquals(50L, wifiExecutor.sharedWifiPollIntervalMsForTests());
+        Field callbackRegisteredField = OkHttpDownloadExecutor.class.getDeclaredField("wifiNetworkCallbackRegistered");
+        callbackRegisteredField.setAccessible(true);
+        callbackRegisteredField.setBoolean(wifiExecutor, true);
+
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (wifiExecutor.sharedWifiPollIntervalMsForTests() != 500L && System.nanoTime() < deadlineNanos) {
+            Thread.sleep(25L);
+        }
+        assertEquals(500L, wifiExecutor.sharedWifiPollIntervalMsForTests());
+
+        assertTrue(wifiExecutor.cancel("late-callback-poll", new File(tempDir, "late-callback.bin")));
+        assertTrue(cancelledLatch.await(5, TimeUnit.SECONDS));
+        assertEquals(0L, wifiExecutor.sharedWifiPollIntervalMsForTests());
+        pool.shutdownNow();
+        wifiExecutor.shutdown();
+    }
+
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {
         server.setDispatcher(
             new Dispatcher() {

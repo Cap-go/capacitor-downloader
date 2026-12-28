@@ -653,6 +653,80 @@ public class CapacitorDownloaderPluginBatchEntryTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    public void stoppingIndividualOkHttpBatchChildStillDispatchesQueuedFiles() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        OkHttpDownloadExecutor wifiExecutor = null;
+        try {
+            Context mockedContext = Mockito.mock(Context.class);
+            ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+            Network cellular = Mockito.mock(Network.class);
+            NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+            when(mockedContext.getApplicationContext()).thenReturn(mockedContext);
+            when(mockedContext.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+            when(connectivityManager.getActiveNetwork()).thenReturn(cellular);
+            when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+            when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+            when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+            wifiExecutor = new OkHttpDownloadExecutor(mockedContext);
+            setField(plugin, "okHttpDownloadExecutor", wifiExecutor);
+
+            String[] urls = {
+                server.url("/s0").toString(),
+                server.url("/s1").toString(),
+                server.url("/s2").toString(),
+                server.url("/s3").toString(),
+                server.url("/s4").toString()
+            };
+            String[] destinations = {
+                "files/stop-child-0.bin",
+                "files/stop-child-1.bin",
+                "files/stop-child-2.bin",
+                "files/stop-child-3.bin",
+                "files/stop-child-4.bin"
+            };
+            PluginCall batchCall = buildBatchCallWithUrlsAndDestinations("stop-child-batch", urls, destinations, "okhttp", "progress");
+            when(batchCall.getString("network")).thenReturn("wifi-only");
+            when(batchCall.getInt("retries")).thenReturn(1);
+            when(batchCall.getLong("networkWaitTimeoutMs")).thenReturn(5_000L);
+
+            plugin.download(batchCall);
+            verify(batchCall, timeout(5000)).resolve(any());
+
+            final OkHttpDownloadExecutor executorRef = wifiExecutor;
+            waitForEvents(() -> executorRef.parkedTransferCount() == 4);
+
+            @SuppressWarnings("unchecked")
+            Map<String, DownloadBatchState> batches = (Map<String, DownloadBatchState>) getField(plugin, "batches").get(plugin);
+            DownloadBatchState batch = batches.get("stop-child-batch");
+            assertNotNull(batch);
+            String child0 = DownloadBatchState.fileTaskId("stop-child-batch", batch.generation, 0);
+            String child4 = DownloadBatchState.fileTaskId("stop-child-batch", batch.generation, 4);
+
+            PluginCall stopChildCall = Mockito.mock(PluginCall.class);
+            when(stopChildCall.getString("id")).thenReturn(child0);
+            plugin.stop(stopChildCall);
+            verify(stopChildCall, timeout(2000)).resolve(any());
+
+            waitForEvents(() -> executorRef.parkedTransferCount() == 4 && executorRef.getActive(child4) != null);
+            assertEquals(OkHttpDownloadExecutor.State.PENDING, executorRef.getActive(child4).state);
+
+            PluginCall stopBatchCall = Mockito.mock(PluginCall.class);
+            when(stopBatchCall.getString("id")).thenReturn("stop-child-batch");
+            plugin.stop(stopBatchCall);
+            verify(stopBatchCall, timeout(2000)).resolve(any());
+            assertEquals(0, wifiExecutor.parkedTransferCount());
+            assertFalse(wifiExecutor.hasActiveSharedWifiPollForTests());
+        } finally {
+            if (wifiExecutor != null) {
+                wifiExecutor.shutdown();
+            }
+            server.shutdown();
+        }
+    }
+
     @Test(timeout = 15_000)
     public void okHttpBatchQueuedFilesPreserveWifiWaitBudgetUntilDispatched() throws Exception {
         AtomicInteger dispatchedRequests = new AtomicInteger(0);

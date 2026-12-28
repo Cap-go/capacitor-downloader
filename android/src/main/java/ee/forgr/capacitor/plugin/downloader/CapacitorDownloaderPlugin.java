@@ -919,6 +919,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     (childId, success, cancelled, errorMessage) ->
                         handler.post(() -> {
                             if (cancelled) {
+                                if (ownsBatch(batchId, batch) && !isBatchCancelled(batch) && !batch.failed.get()) {
+                                    dispatchNextOkHttpBatchFiles(batch, 1);
+                                }
                                 return;
                             }
                             if (!ownsBatch(batchId, batch)) {

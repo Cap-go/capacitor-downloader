@@ -101,13 +101,13 @@ public class DownloadConnectionRetryTest {
 
     @Test
     public void normalizeNetworkWaitTimeoutDefaultsCapsAndAcceptsZero() {
+        assertEquals(300_000L, DownloadConnectionRetry.DEFAULT_NETWORK_WAIT_TIMEOUT_MS);
+        assertEquals(600_000L, DownloadConnectionRetry.MAX_NETWORK_WAIT_TIMEOUT_MS);
         assertEquals(DownloadConnectionRetry.DEFAULT_NETWORK_WAIT_TIMEOUT_MS, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(null));
         assertEquals(0L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(0L));
         assertEquals(15_000L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(15_000L));
-        assertEquals(
-            DownloadConnectionRetry.MAX_NETWORK_WAIT_TIMEOUT_MS,
-            DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(DownloadConnectionRetry.MAX_NETWORK_WAIT_TIMEOUT_MS + 10_000L)
-        );
+        assertEquals(600_000L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(600_001L));
+        assertEquals(600_000L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(3_600_000L));
     }
 
     @Test(expected = IllegalArgumentException.class)

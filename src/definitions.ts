@@ -202,12 +202,13 @@ export interface DownloadOptions {
    */
   retries?: number;
   /**
-   * Maximum time in milliseconds to wait for an allowed network (such as Wi-Fi when `network` is `'wifi-only'`)
-   * when `retries` is greater than `0` on Android OkHttp downloads.
+   * Maximum total time in milliseconds per file across attempts to wait for an allowed network (such as Wi-Fi when
+   * `network` is `'wifi-only'`) when `retries` is greater than `0` on Android OkHttp downloads.
    *
-   * Defaults to `300000` (5 minutes), capped at `3600000` (1 hour). Set to `0` to fail immediately when an allowed
-   * network is unavailable. Negative values are rejected. Ignored when `retries` is `0`, and ignored on Android
-   * DownloadManager, iOS (where URLSession waits natively), and Web.
+   * Defaults to `300000` (5 minutes), capped at `600000` (10 minutes). Set to `0` to fail immediately when an allowed
+   * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
+   * threads. Ignored when `retries` is `0`, and ignored on Android DownloadManager, iOS (where URLSession waits
+   * natively), and Web.
    *
    * @default 300000
    */
@@ -363,12 +364,13 @@ export interface DownloadBatchOptions {
    */
   retries?: number;
   /**
-   * Maximum time in milliseconds to wait for an allowed network (such as Wi-Fi when `network` is `'wifi-only'`)
-   * when `retries` is greater than `0` on Android OkHttp batch downloads.
+   * Maximum total time in milliseconds per file across attempts to wait for an allowed network (such as Wi-Fi when
+   * `network` is `'wifi-only'`) when `retries` is greater than `0` on Android OkHttp batch downloads.
    *
-   * Defaults to `300000` (5 minutes), capped at `3600000` (1 hour). Set to `0` to fail immediately when an allowed
-   * network is unavailable. Negative values are rejected. Ignored when `retries` is `0`, and ignored on Android
-   * DownloadManager, iOS (where URLSession waits natively), and Web.
+   * Defaults to `300000` (5 minutes), capped at `600000` (10 minutes). Set to `0` to fail immediately when an allowed
+   * network is unavailable. Negative values are rejected. Waiting transfers do not hold OkHttp transfer slots or worker
+   * threads. Ignored when `retries` is `0`, and ignored on Android DownloadManager, iOS (where URLSession waits
+   * natively), and Web.
    *
    * @default 300000
    */
@@ -378,9 +380,10 @@ export interface DownloadBatchOptions {
    *
    * Instead, the failed file is reported through a `downloadFileFailed` event and the batch continues downloading the
    * remaining files. When all files have finished, `downloadCompleted` fires with `failedCount` set to the number of
-   * HTTP-failed files. Non-HTTP errors (such as connection failures after retries, network wait timeouts, or filesystem
-   * errors) still fail the batch with `downloadFailed`. Defaults to `false` to preserve existing fail-fast behavior.
-   * Ignored on Android DownloadManager batches, iOS, and Web.
+   * HTTP-failed files. If every file fails with an HTTP error, completion notifications are skipped and
+   * `downloadFailedNotificationText` is shown instead when configured. Non-HTTP errors (such as connection failures
+   * after retries, network wait timeouts, or filesystem errors) still fail the batch with `downloadFailed`. Defaults
+   * to `false` to preserve existing fail-fast behavior. Ignored on Android DownloadManager batches, iOS, and Web.
    *
    * @default false
    */
@@ -550,6 +553,8 @@ export interface CapacitorDownloaderPlugin {
       error: string;
       /** HTTP status code returned by the server, when available */
       statusCode?: number;
+      /** Updated overall batch progress from 0 to 1 after this file settles */
+      progress?: number;
     }) => void,
   ): Promise<PluginListenerHandle>;
 

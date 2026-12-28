@@ -41,10 +41,12 @@ const checkListeners = (plugin: CapacitorDownloaderPlugin) => {
     const fileIndex: number = error.fileIndex;
     const message: string = error.error;
     const statusCode: number | undefined = error.statusCode;
+    const progress: number | undefined = error.progress;
     void id;
     void fileIndex;
     void message;
     void statusCode;
+    void progress;
   });
 };
 

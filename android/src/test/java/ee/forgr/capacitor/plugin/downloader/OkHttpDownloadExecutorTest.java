@@ -1864,6 +1864,11 @@ public class OkHttpDownloadExecutorTest {
         when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
 
         OkHttpDownloadExecutor wifiExecutor = new OkHttpDownloadExecutor(context);
+        // Simulate a registered NetworkCallback so the poll interval is 500ms; prompt cancel must rely on wakeup signalling.
+        Field callbackRegisteredField = OkHttpDownloadExecutor.class.getDeclaredField("wifiNetworkCallbackRegistered");
+        callbackRegisteredField.setAccessible(true);
+        callbackRegisteredField.setBoolean(wifiExecutor, true);
+
         File destination = new File(tempDir, "wifi-wait-cancel.bin");
         CountDownLatch finished = new CountDownLatch(1);
         AtomicBoolean success = new AtomicBoolean(true);
@@ -1871,7 +1876,6 @@ public class OkHttpDownloadExecutorTest {
 
         OkHttpDownloadExecutor.ActiveDownload reservation = wifiExecutor.beginTransfer("wifi-wait-cancel");
         assertNotNull(reservation);
-        long startNanos = System.nanoTime();
         Thread worker = new Thread(() ->
             wifiExecutor.start(
                 reservation,
@@ -1892,13 +1896,14 @@ public class OkHttpDownloadExecutorTest {
         );
         worker.start();
 
-        Thread.sleep(150L);
+        Thread.sleep(100L);
+        long cancelStartNanos = System.nanoTime();
         assertTrue(wifiExecutor.cancel("wifi-wait-cancel", destination));
         assertTrue(finished.await(5, TimeUnit.SECONDS));
-        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        long cancelWakeupMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNanos);
         assertFalse(success.get());
         assertTrue(cancelledFlag.get());
-        assertTrue("expected prompt cancel wakeup, got " + elapsedMs + "ms", elapsedMs < 2_000L);
+        assertTrue("expected immediate cancel wakeup (<200ms), got " + cancelWakeupMs + "ms", cancelWakeupMs < 200L);
         assertEquals(4, wifiExecutor.availableTransferSlots());
         worker.join(2_000L);
         wifiExecutor.shutdown();
@@ -1992,6 +1997,268 @@ public class OkHttpDownloadExecutorTest {
         assertEquals(2, server.getRequestCount());
         assertEquals(payload.length, destination.length());
         wifiExecutor.shutdown();
+    }
+
+    @Test(timeout = 10_000)
+    public void wifiOnlyFlapBetweenLookupAndRecheckResumesWaitingInsteadOfFailing() throws Exception {
+        byte[] payload = "wifi-flap-recovered".getBytes(StandardCharsets.UTF_8);
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        Context context = Mockito.mock(Context.class);
+        ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+        Network wifi1 = Mockito.mock(Network.class);
+        Network cellular = Mockito.mock(Network.class);
+        Network wifi2 = Mockito.mock(Network.class);
+        NetworkCapabilities wifi1Caps = Mockito.mock(NetworkCapabilities.class);
+        NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+        NetworkCapabilities wifi2Caps = Mockito.mock(NetworkCapabilities.class);
+        AtomicReference<Network> activeNetwork = new AtomicReference<>(wifi1);
+        java.util.concurrent.atomic.AtomicInteger wifi1CapChecks = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        when(context.getApplicationContext()).thenReturn(context);
+        when(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+        when(connectivityManager.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+        when(connectivityManager.getNetworkCapabilities(wifi1)).thenAnswer((invocation) -> {
+            // First check succeeds (lookup), second check fails (flap right before binding socket).
+            if (wifi1CapChecks.getAndIncrement() == 0) {
+                return wifi1Caps;
+            }
+            activeNetwork.set(cellular);
+            return null;
+        });
+        when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+        when(connectivityManager.getNetworkCapabilities(wifi2)).thenReturn(wifi2Caps);
+        when(wifi1Caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+        when(wifi1Caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        when(wifi2Caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+        when(wifi2Caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        Mockito.doAnswer((invocation) -> null)
+            .when(wifi2)
+            .bindSocket(ArgumentMatchers.any(Socket.class));
+
+        OkHttpDownloadExecutor wifiExecutor = new OkHttpDownloadExecutor(context);
+        File destination = new File(tempDir, "wifi-flap.bin");
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(false);
+        AtomicReference<String> error = new AtomicReference<>();
+
+        Thread restorer = new Thread(() -> {
+            try {
+                Thread.sleep(150L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            activeNetwork.set(wifi2);
+        });
+        restorer.start();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = wifiExecutor.beginTransfer("wifi-flap");
+        assertNotNull(reservation);
+        wifiExecutor.start(
+            reservation,
+            server.url("/wifi-flap").toString(),
+            destination,
+            new JSObject(),
+            "wifi-only",
+            1,
+            2_000L,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> {
+                success.set(ok);
+                error.set(errorMessage);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        restorer.join(2_000L);
+        assertTrue("expected flap recovery to succeed, error=" + error.get(), success.get());
+        assertEquals(payload.length, destination.length());
+        assertEquals(1, server.getRequestCount());
+        assertEquals(4, wifiExecutor.availableTransferSlots());
+        wifiExecutor.shutdown();
+    }
+
+    @Test(timeout = 20_000)
+    public void wifiOnlySharedBudgetAcrossRetriesCapsTotalWaitTime() throws Exception {
+        byte[] payload = "shared-budget".getBytes(StandardCharsets.UTF_8);
+        server.enqueue(
+            new MockResponse()
+                .setBody(new okio.Buffer().write(payload))
+                .addHeader("Content-Length", String.valueOf(payload.length))
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+        );
+
+        Context context = Mockito.mock(Context.class);
+        ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+        Network cellular = Mockito.mock(Network.class);
+        Network wifi = Mockito.mock(Network.class);
+        NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+        NetworkCapabilities wifiCaps = Mockito.mock(NetworkCapabilities.class);
+        AtomicReference<Network> activeNetwork = new AtomicReference<>(cellular);
+        AtomicBoolean wifiUsable = new AtomicBoolean(true);
+
+        when(context.getApplicationContext()).thenReturn(context);
+        when(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+        when(connectivityManager.getActiveNetwork()).thenAnswer((invocation) -> activeNetwork.get());
+        when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+        when(connectivityManager.getNetworkCapabilities(wifi)).thenAnswer((invocation) -> wifiUsable.get() ? wifiCaps : null);
+        when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        when(wifiCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true);
+        when(wifiCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+        Mockito.doAnswer((invocation) -> null)
+            .when(wifi)
+            .bindSocket(ArgumentMatchers.any(Socket.class));
+
+        OkHttpDownloadExecutor wifiExecutor = new OkHttpDownloadExecutor(context);
+        File destination = new File(tempDir, "wifi-shared-budget.bin");
+        CountDownLatch finished = new CountDownLatch(1);
+        CountDownLatch retryReset = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(true);
+        AtomicReference<String> error = new AtomicReference<>();
+
+        Thread networkFlapper = new Thread(() -> {
+            try {
+                Thread.sleep(600L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            activeNetwork.set(wifi);
+        });
+        networkFlapper.start();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = wifiExecutor.beginTransfer("wifi-shared-budget");
+        assertNotNull(reservation);
+        java.util.concurrent.atomic.AtomicLong retryResetNanos = new java.util.concurrent.atomic.AtomicLong(0L);
+        wifiExecutor.start(
+            reservation,
+            server.url("/shared-budget").toString(),
+            destination,
+            new JSObject(),
+            "wifi-only",
+            1,
+            900L,
+            null,
+            (id, progress) -> {
+                if (progress == 0f && retryReset.getCount() > 0) {
+                    wifiUsable.set(false);
+                    activeNetwork.set(cellular);
+                    retryResetNanos.set(System.nanoTime());
+                    retryReset.countDown();
+                }
+            },
+            (id, ok, cancelled, errorMessage) -> {
+                success.set(ok);
+                error.set(errorMessage);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(retryReset.await(5, TimeUnit.SECONDS));
+        assertTrue(finished.await(10, TimeUnit.SECONDS));
+        networkFlapper.join(2_000L);
+        long afterRetryDelayMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - retryResetNanos.get()) - 5_000L;
+        assertFalse(success.get());
+        assertEquals("Wi-Fi required for this download (timed out waiting for Wi-Fi)", error.get());
+        assertTrue(
+            "expected shared wait budget (~300ms left, not a fresh 900ms), waited " + afterRetryDelayMs + "ms after backoff",
+            afterRetryDelayMs < 650L
+        );
+        wifiExecutor.shutdown();
+    }
+
+    @Test(timeout = 10_000)
+    public void wifiOnlyWaitingForWifiWakesPromptlyOnShutdown() throws Exception {
+        Context context = Mockito.mock(Context.class);
+        ConnectivityManager connectivityManager = Mockito.mock(ConnectivityManager.class);
+        Network cellular = Mockito.mock(Network.class);
+        NetworkCapabilities cellularCaps = Mockito.mock(NetworkCapabilities.class);
+
+        when(context.getApplicationContext()).thenReturn(context);
+        when(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivityManager);
+        when(connectivityManager.getActiveNetwork()).thenReturn(cellular);
+        when(connectivityManager.getNetworkCapabilities(cellular)).thenReturn(cellularCaps);
+        when(cellularCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(false);
+        when(cellularCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)).thenReturn(true);
+
+        // Synchronous waiter path.
+        OkHttpDownloadExecutor syncExecutor = new OkHttpDownloadExecutor(context);
+        Field callbackRegisteredField = OkHttpDownloadExecutor.class.getDeclaredField("wifiNetworkCallbackRegistered");
+        callbackRegisteredField.setAccessible(true);
+        callbackRegisteredField.setBoolean(syncExecutor, true);
+
+        CountDownLatch syncFinished = new CountDownLatch(1);
+        AtomicReference<String> syncError = new AtomicReference<>();
+        OkHttpDownloadExecutor.ActiveDownload syncReservation = syncExecutor.beginTransfer("wifi-shutdown-sync");
+        assertNotNull(syncReservation);
+        Thread syncWorker = new Thread(() ->
+            syncExecutor.start(
+                syncReservation,
+                server.url("/shutdown-sync").toString(),
+                new File(tempDir, "shutdown-sync.bin"),
+                new JSObject(),
+                "wifi-only",
+                1,
+                10_000L,
+                null,
+                (id, progress) -> {},
+                (id, ok, cancelled, errorMessage) -> {
+                    syncError.set(errorMessage);
+                    syncFinished.countDown();
+                }
+            )
+        );
+        syncWorker.start();
+        Thread.sleep(100L);
+        long syncShutdownStart = System.nanoTime();
+        syncExecutor.shutdown();
+        assertTrue(syncFinished.await(5, TimeUnit.SECONDS));
+        long syncWakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - syncShutdownStart);
+        assertEquals("Download manager is shutting down", syncError.get());
+        assertTrue("expected prompt sync shutdown (<500ms), got " + syncWakeMs + "ms", syncWakeMs < 500L);
+        assertEquals(4, syncExecutor.availableTransferSlots());
+        syncWorker.join(2_000L);
+
+        // Parked waiter path (with resubmitExecutor).
+        OkHttpDownloadExecutor parkedExecutor = new OkHttpDownloadExecutor(context);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        CountDownLatch parkedFinished = new CountDownLatch(1);
+        AtomicReference<String> parkedError = new AtomicReference<>();
+        OkHttpDownloadExecutor.ActiveDownload parkedReservation = parkedExecutor.beginTransfer("wifi-shutdown-parked");
+        assertNotNull(parkedReservation);
+        parkedExecutor.start(
+            parkedReservation,
+            server.url("/shutdown-parked").toString(),
+            new File(tempDir, "shutdown-parked.bin"),
+            new JSObject(),
+            "wifi-only",
+            1,
+            10_000L,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelled, errorMessage) -> {
+                parkedError.set(errorMessage);
+                parkedFinished.countDown();
+            },
+            pool
+        );
+        assertEquals(1, parkedExecutor.parkedTransferCount());
+        assertEquals(4, parkedExecutor.availableTransferSlots());
+        long parkedShutdownStart = System.nanoTime();
+        parkedExecutor.shutdown();
+        assertTrue(parkedFinished.await(5, TimeUnit.SECONDS));
+        long parkedWakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parkedShutdownStart);
+        assertEquals("Download manager is shutting down", parkedError.get());
+        assertTrue("expected prompt parked shutdown (<500ms), got " + parkedWakeMs + "ms", parkedWakeMs < 500L);
+        assertEquals(0, parkedExecutor.parkedTransferCount());
+        assertEquals(4, parkedExecutor.availableTransferSlots());
+        pool.shutdownNow();
     }
 
     private void installOutcomeDispatcher(byte[] payload, int successCount, int http500Count) {

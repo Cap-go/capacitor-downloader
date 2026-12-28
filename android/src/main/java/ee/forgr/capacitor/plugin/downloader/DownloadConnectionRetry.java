@@ -16,7 +16,7 @@ final class DownloadConnectionRetry {
 
     static final long MAX_RETRY_DELAY_MS = 600_000L;
     static final long DEFAULT_NETWORK_WAIT_TIMEOUT_MS = 300_000L;
-    static final long MAX_NETWORK_WAIT_TIMEOUT_MS = 3_600_000L;
+    static final long MAX_NETWORK_WAIT_TIMEOUT_MS = 600_000L;
 
     private DownloadConnectionRetry() {}
 

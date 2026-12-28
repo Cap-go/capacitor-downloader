@@ -157,6 +157,79 @@ final class DownloadDestinationStoreTests: XCTestCase {
 
         XCTAssertNil(store.takeDestination(for: "task-1"))
     }
+
+    func testConcurrentSetTakeAndRemoveDoNotLoseDestinations() {
+        let count = 60
+        for index in 0..<count {
+            store.setDestination("files/take-\(index).bin", for: "take-\(index)")
+            store.setDestination("files/remove-\(index).bin", for: "remove-\(index)")
+        }
+
+        let setQueue = DispatchQueue(label: "DownloadDestinationStoreTests.set", attributes: .concurrent)
+        let takeQueue = DispatchQueue(label: "DownloadDestinationStoreTests.take", attributes: .concurrent)
+        let removeQueue = DispatchQueue(label: "DownloadDestinationStoreTests.remove", attributes: .concurrent)
+        let group = DispatchGroup()
+        let resultsLock = NSLock()
+        var takenResults: [String: String] = [:]
+
+        for index in 0..<count {
+            group.enter()
+            setQueue.async {
+                self.store.setDestination("files/set-\(index).bin", for: "set-\(index)")
+                group.leave()
+            }
+
+            group.enter()
+            takeQueue.async {
+                if let destination = self.store.takeDestination(for: "take-\(index)") {
+                    resultsLock.lock()
+                    takenResults["take-\(index)"] = destination
+                    resultsLock.unlock()
+                }
+                group.leave()
+            }
+
+            group.enter()
+            removeQueue.async {
+                self.store.removeDestination(for: "remove-\(index)")
+                group.leave()
+            }
+        }
+
+        group.wait()
+
+        for index in 0..<count {
+            let takeId = "take-\(index)"
+            XCTAssertEqual(takenResults[takeId], "files/take-\(index).bin")
+            XCTAssertNil(store.takeDestination(for: takeId))
+            XCTAssertNil(store.takeDestination(for: "remove-\(index)"))
+
+            let setId = "set-\(index)"
+            XCTAssertEqual(store.takeDestination(for: setId), "files/set-\(index).bin")
+            XCTAssertNil(store.takeDestination(for: setId))
+        }
+    }
+
+    func testConcurrentTakeDestinationReturnsValueExactlyOnce() {
+        for index in 0..<25 {
+            let id = "race-\(index)"
+            let expected = "files/race-\(index).bin"
+            store.setDestination(expected, for: id)
+
+            let resultsLock = NSLock()
+            var taken: [String] = []
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                if let destination = store.takeDestination(for: id) {
+                    resultsLock.lock()
+                    taken.append(destination)
+                    resultsLock.unlock()
+                }
+            }
+
+            XCTAssertEqual(taken, [expected])
+            XCTAssertNil(store.takeDestination(for: id))
+        }
+    }
 }
 
 final class DownloadBatchProgressTests: XCTestCase {

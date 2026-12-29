@@ -280,6 +280,26 @@ final class DownloadDestinationStoreTests: XCTestCase {
         XCTAssertNil(reloaded.takeDestination(for: "bg-task"))
         XCTAssertEqual(reloaded.takeDestination(for: "main-task"), "files/main.bin")
     }
+
+    func testFlushPersistenceRunsCompletionOffPersistenceQueue() {
+        store.setDestination("files/first.bin", for: "first-task")
+        let nestedFlushed = expectation(description: "nested flush completes off persistence queue")
+
+        store.flushPersistence {
+            let reloadedAfterFirst = DownloadDestinationStore(defaults: self.defaults)
+            XCTAssertEqual(reloadedAfterFirst.takeDestination(for: "first-task"), "files/first.bin")
+
+            self.store.setDestination("files/second.bin", for: "second-task")
+            self.store.flushPersistence {
+                let reloadedAfterSecond = DownloadDestinationStore(defaults: self.defaults)
+                XCTAssertEqual(reloadedAfterSecond.takeDestination(for: "first-task"), "files/first.bin")
+                XCTAssertEqual(reloadedAfterSecond.takeDestination(for: "second-task"), "files/second.bin")
+                nestedFlushed.fulfill()
+            }
+        }
+
+        wait(for: [nestedFlushed], timeout: 2.0)
+    }
 }
 
 final class DownloadBatchProgressTests: XCTestCase {

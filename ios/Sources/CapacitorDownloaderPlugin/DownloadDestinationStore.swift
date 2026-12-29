@@ -49,7 +49,9 @@ final class DownloadDestinationStore {
     }
 
     internal func flushPersistence(_ completion: @escaping () -> Void) {
-        persistenceQueue.async(execute: completion)
+        persistenceQueue.async {
+            DispatchQueue.global(qos: .userInitiated).async(execute: completion)
+        }
     }
 
     private func schedulePersist() {

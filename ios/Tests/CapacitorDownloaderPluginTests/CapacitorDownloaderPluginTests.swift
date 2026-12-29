@@ -460,6 +460,90 @@ final class DownloadSingleStartupTests: XCTestCase {
         wait(for: [batchResolved], timeout: 2.0)
         plugin.tearDownBatchForTests(batchId: "batch-reserve")
     }
+
+    private func makeContinuedBatchCall(
+        callbackId: String,
+        batchId: String,
+        destination: String,
+        expectCancel: Bool,
+        done: XCTestExpectation
+    ) -> CAPPluginCall? {
+        let files: JSArray = [["url": "https://example.invalid/file.bin", "destination": destination]]
+        let options: [String: Any] = [
+            "id": batchId, "iosContinuedProcessing": true, "title": callbackId, "files": files
+        ]
+        return CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "download",
+            options: options,
+            success: { _, _ in
+                if expectCancel {
+                    XCTFail("\(callbackId) must reject")
+                } else {
+                    done.fulfill()
+                }
+            },
+            error: { error in
+                guard expectCancel else { return XCTFail(error?.message ?? "\(callbackId) failed") }
+                XCTAssertEqual(error?.message, "Download was cancelled")
+                done.fulfill()
+            }
+        )
+    }
+
+    private func makeStopCall(callbackId: String, batchId: String, done: XCTestExpectation) -> CAPPluginCall? {
+        CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "stop",
+            options: ["id": batchId],
+            success: { _, _ in done.fulfill() },
+            error: { XCTFail($0?.message ?? "\(callbackId) failed") }
+        )
+    }
+
+    func testBatchContinuedProcessingGenerationTracksFallbackAndIgnoresStaleAbort() {
+        let suiteName = "CapacitorDownloaderPluginTests.continuedGen"
+        guard let defaults = UserDefaults(suiteName: suiteName) else { return XCTFail("defaults failed") }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let plugin = CapacitorDownloaderPlugin(batchStore: DownloadBatchStore(defaults: defaults))
+        plugin.load()
+        plugin.skipBatchTaskResumeForTests = true
+        let releasePersistence = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
+        defer { releasePersistence() }
+        let batchId = "batch-cp-gen"
+        let (batchOneDone, stopOneDone) = (expectation(description: "batchOne"), expectation(description: "stopOne"))
+        let (batchTwoDone, stopTwoDone) = (expectation(description: "batchTwo"), expectation(description: "stopTwo"))
+        guard
+            let batchOne = makeContinuedBatchCall(
+                callbackId: "cp-one", batchId: batchId, destination: "cp-gen-1.bin",
+                expectCancel: true, done: batchOneDone
+            ),
+            let stopOne = makeStopCall(callbackId: "stop-one", batchId: batchId, done: stopOneDone),
+            let batchTwo = makeContinuedBatchCall(
+                callbackId: "cp-two", batchId: batchId, destination: "cp-gen-2.bin",
+                expectCancel: false, done: batchTwoDone
+            ),
+            let stopTwo = makeStopCall(callbackId: "stop-two", batchId: batchId, done: stopTwoDone)
+        else { return XCTFail("call init failed") }
+        plugin.download(batchOne)
+        let genOne = plugin.batchCoordinatorForTests.generation(for: batchId)
+        XCTAssertNotNil(genOne)
+        XCTAssertEqual(plugin.testing_continuedProcessingGeneration(for: batchId), genOne)
+        plugin.stop(stopOne)
+        wait(for: [stopOneDone], timeout: 2.0)
+        XCTAssertNil(plugin.testing_continuedProcessingGeneration(for: batchId))
+        plugin.download(batchTwo)
+        let genTwo = plugin.batchCoordinatorForTests.generation(for: batchId)
+        XCTAssertNotEqual(genTwo, genOne)
+        XCTAssertEqual(plugin.testing_continuedProcessingGeneration(for: batchId), genTwo)
+        releasePersistence()
+        wait(for: [batchOneDone, batchTwoDone], timeout: 2.0)
+        XCTAssertEqual(plugin.testing_continuedProcessingGeneration(for: batchId), genTwo)
+        plugin.stop(stopTwo)
+        wait(for: [stopTwoDone], timeout: 2.0)
+        XCTAssertNil(plugin.testing_continuedProcessingGeneration(for: batchId))
+    }
 }
 
 final class DownloadBatchProgressTests: XCTestCase {

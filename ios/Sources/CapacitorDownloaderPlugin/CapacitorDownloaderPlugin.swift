@@ -804,6 +804,9 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         )
 
         let continuedRequest = parseBatchContinuedProcessingRequest(call)
+        if continuedRequest != nil {
+            setContinuedProcessingGeneration(downloadId: batchId, generation: generation)
+        }
         continuedProcessing.beginIfPossible(downloadId: batchId, request: continuedRequest) { [weak self] useForeground in
             guard let self else {
                 call.reject("Download plugin was deallocated before the batch could start")
@@ -813,7 +816,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.tasksLock.lock()
                 self.pendingDownloadStarts.subtract(childIds)
                 self.tasksLock.unlock()
-                if continuedRequest != nil, useForeground {
+                if continuedRequest != nil {
                     self.continuedProcessingGenerationsLock.lock()
                     let currentGen = self.continuedProcessingGenerations[batchId]
                     let ownsContinued = currentGen == nil || currentGen == generation
@@ -830,9 +833,6 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 call.reject("Download was cancelled")
                 return
-            }
-            if continuedRequest != nil, useForeground {
-                self.setContinuedProcessingGeneration(downloadId: batchId, generation: generation)
             }
             let batchSession = self.downloadSession(allowsCellularAccess: !wifiOnly, preferForegroundCapable: useForeground)
             var stagedTasks: [(taskId: String, task: URLSessionDownloadTask)] = []
@@ -1368,6 +1368,10 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
 
     internal func testing_cancelDownloadFromContinuedProcessingExpiry(downloadId: String) {
         cancelDownloadFromContinuedProcessingExpiry(downloadId)
+    }
+
+    internal func testing_continuedProcessingGeneration(for downloadId: String) -> UInt64? {
+        continuedProcessingGeneration(for: downloadId)
     }
 }
 

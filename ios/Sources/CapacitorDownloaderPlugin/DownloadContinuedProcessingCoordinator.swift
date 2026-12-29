@@ -104,12 +104,16 @@ final class DownloadContinuedProcessingCoordinator {
             return
         }
 
+        #if !targetEnvironment(macCatalyst)
         if #available(iOS 26.0, *) {
             let submission = registerSubmission(for: key)
             submitContinuedTask(key: key, submission: submission, request: request, onReady: onReady)
         } else {
             onReady(false)
         }
+        #else
+        onReady(false)
+        #endif
     }
 
     func reportProgress(downloadId: String, fraction: Double) {
@@ -237,6 +241,7 @@ final class DownloadContinuedProcessingCoordinator {
     }
 }
 
+#if !targetEnvironment(macCatalyst)
 private extension DownloadContinuedProcessingCoordinator {
     @available(iOS 26.0, *)
     func makeTaskHandle(for continued: BGContinuedProcessingTask) -> DownloadContinuedProcessingTaskHandle {
@@ -309,3 +314,4 @@ private extension DownloadContinuedProcessingCoordinator {
         }
     }
 }
+#endif

@@ -362,6 +362,62 @@ final class DownloadSingleStartupTests: XCTestCase {
         XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
     }
 
+    func testSingleDownloadStopInvalidatesIdentityBeforeCancelAndRejectsConcurrentFlush() {
+        let plugin = CapacitorDownloaderPlugin()
+        plugin.load()
+        let downloadId = "single-stop-before-cancel"
+        let releasePersistence = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
+        defer {
+            plugin.testingOnBeforeStopTaskCancel = nil
+            releasePersistence()
+        }
+        let downloadSettled = expectation(description: "download rejected before cancel")
+        let stopResolved = expectation(description: "stop resolved")
+        let flushRejectedBeforeCancel = DispatchSemaphore(value: 0)
+        var identityClearedBeforeCancel = false
+
+        guard let downloadCall = CAPPluginCall(
+            callbackId: "single-stop-race-download",
+            methodName: "download",
+            options: [
+                "id": downloadId,
+                "url": "https://example.invalid/file.bin",
+                "destination": "single-stop-before-cancel.bin"
+            ],
+            success: { _, _ in
+                flushRejectedBeforeCancel.signal()
+                XCTFail("download must reject as cancelled when flush runs before task.cancel()")
+            },
+            error: { error in
+                XCTAssertEqual(error?.message, "Download was cancelled")
+                flushRejectedBeforeCancel.signal()
+                downloadSettled.fulfill()
+            }
+        ), let stopCall = CAPPluginCall(
+            callbackId: "single-stop-race-call",
+            methodName: "stop",
+            options: ["id": downloadId],
+            success: { _, _ in stopResolved.fulfill() },
+            error: { XCTFail("stop should succeed: \($0?.message ?? "unknown")") }
+        ) else {
+            return XCTFail("failed to create CAPPluginCall")
+        }
+
+        plugin.testingOnBeforeStopTaskCancel = { cancelledId in
+            XCTAssertEqual(cancelledId, downloadId)
+            identityClearedBeforeCancel = !plugin.hasRegisteredTask(id: cancelledId)
+            releasePersistence()
+            XCTAssertEqual(flushRejectedBeforeCancel.wait(timeout: .now() + 2.0), .success)
+        }
+
+        plugin.download(downloadCall)
+        plugin.stop(stopCall)
+        wait(for: [downloadSettled, stopResolved], timeout: 2.0)
+        XCTAssertTrue(identityClearedBeforeCancel)
+        XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
+        XCTAssertNil(DownloadDestinationStore.shared.takeDestination(for: downloadId))
+    }
+
     func testSingleDownloadImmediatePauseAndStopFindsTask() {
         let plugin = CapacitorDownloaderPlugin()
         plugin.load()
@@ -761,6 +817,116 @@ final class DownloadContinuedProcessingTests: XCTestCase {
 
         taskTwo.triggerExpiration()
         XCTAssertNil(plugin.batchCoordinatorForTests.generation(for: batchId))
+        XCTAssertEqual(taskTwo.completions, [false])
+    }
+}
+
+final class DownloadSingleContinuedProcessingTests: XCTestCase {
+    override func tearDown() {
+        let flushed = expectation(description: "shared destination store flushed")
+        DownloadDestinationStore.shared.flushPersistence { flushed.fulfill() }
+        wait(for: [flushed], timeout: 2.0)
+        super.tearDown()
+    }
+
+    private func makeContinuedSingleCall(
+        callbackId: String,
+        downloadId: String,
+        destination: String,
+        expectCancel: Bool,
+        done: XCTestExpectation
+    ) -> CAPPluginCall? {
+        CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "download",
+            options: [
+                "id": downloadId,
+                "url": "https://example.invalid/\(destination)",
+                "destination": destination,
+                "iosContinuedProcessing": true,
+                "title": callbackId
+            ],
+            success: { result, _ in
+                if expectCancel {
+                    XCTFail("\(callbackId) must reject")
+                } else {
+                    XCTAssertEqual(result?.data?["state"] as? String, "RUNNING")
+                    done.fulfill()
+                }
+            },
+            error: { error in
+                guard expectCancel else { return XCTFail(error?.message ?? "\(callbackId) failed") }
+                XCTAssertEqual(error?.message, "Download was cancelled")
+                done.fulfill()
+            }
+        )
+    }
+
+    private func makeStopCall(callbackId: String, downloadId: String, done: XCTestExpectation) -> CAPPluginCall? {
+        CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "stop",
+            options: ["id": downloadId],
+            success: { _, _ in done.fulfill() },
+            error: { XCTFail($0?.message ?? "\(callbackId) failed") }
+        )
+    }
+
+    func testSingleDownloadStopDuringContinuedProcessingWaitCancelsAndAllowsIdReuse() {
+        let plugin = CapacitorDownloaderPlugin()
+        plugin.load()
+        plugin.skipSingleTaskResumeForTests = true
+        defer { plugin.continuedProcessingForTests.testingSubmitHandler = nil }
+        var submissions: [PendingContinuedSubmission] = []
+        plugin.continuedProcessingForTests.testingSubmitHandler = { _, generation, _, launch, fallback in
+            submissions.append(PendingContinuedSubmission(generation: generation, launch: launch, fallback: fallback))
+        }
+        let downloadId = "single-cp-stop-reuse"
+        let (firstDone, stopOneDone) = (expectation(description: "firstDone"), expectation(description: "stopOneDone"))
+        let (secondDone, stopTwoDone) = (expectation(description: "second"), expectation(description: "stopTwo"))
+        guard
+            let firstCall = makeContinuedSingleCall(
+                callbackId: "single-cp-1", downloadId: downloadId, destination: "single-cp-one.bin",
+                expectCancel: true, done: firstDone
+            ),
+            let stopOne = makeStopCall(callbackId: "single-stop-1", downloadId: downloadId, done: stopOneDone),
+            let secondCall = makeContinuedSingleCall(
+                callbackId: "single-cp-2", downloadId: downloadId, destination: "single-cp-two.bin",
+                expectCancel: false, done: secondDone
+            ),
+            let stopTwo = makeStopCall(callbackId: "single-stop-2", downloadId: downloadId, done: stopTwoDone)
+        else { return XCTFail("call init failed") }
+
+        plugin.download(firstCall)
+        XCTAssertEqual(submissions.count, 1)
+        XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
+        XCTAssertTrue(plugin.continuedProcessingForTests.hasActiveSubmissionForTests(downloadId: downloadId))
+
+        plugin.stop(stopOne)
+        wait(for: [stopOneDone], timeout: 2.0)
+        XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
+        XCTAssertFalse(plugin.continuedProcessingForTests.hasActiveSubmissionForTests(downloadId: downloadId))
+        XCTAssertNil(DownloadDestinationStore.shared.takeDestination(for: downloadId))
+
+        plugin.download(secondCall)
+        XCTAssertEqual(submissions.count, 2)
+        let taskOne = RecordedContinuedTask()
+        submissions[0].launch(taskOne.handle)
+        wait(for: [firstDone], timeout: 2.0)
+        XCTAssertEqual(taskOne.completions, [false])
+        XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
+        XCTAssertTrue(plugin.continuedProcessingForTests.hasActiveSubmissionForTests(downloadId: downloadId))
+
+        let taskTwo = RecordedContinuedTask()
+        submissions[1].launch(taskTwo.handle)
+        wait(for: [secondDone], timeout: 2.0)
+        XCTAssertTrue(plugin.hasRegisteredTask(id: downloadId))
+        XCTAssertEqual(taskTwo.completions, [])
+        XCTAssertEqual(DownloadDestinationStore.shared.takeDestination(for: downloadId), "single-cp-two.bin")
+
+        plugin.stop(stopTwo)
+        wait(for: [stopTwoDone], timeout: 2.0)
+        XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
         XCTAssertEqual(taskTwo.completions, [false])
     }
 }

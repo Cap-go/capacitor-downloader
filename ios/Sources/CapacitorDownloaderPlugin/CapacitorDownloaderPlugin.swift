@@ -612,28 +612,34 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Download plugin was deallocated before the download could start")
                 return
             }
-            self.tasksLock.lock()
-            self.pendingDownloadStarts.remove(id)
-            self.tasksLock.unlock()
-            self.foregroundSessionLock.lock()
-            if useForeground {
-                self.foregroundSessionDownloadIds.insert(id)
+            DownloadDestinationStore.shared.flushPersistence { [weak self] in
+                guard let self else {
+                    call.reject("Download plugin was deallocated before the download could start")
+                    return
+                }
+                self.tasksLock.lock()
+                self.pendingDownloadStarts.remove(id)
+                self.tasksLock.unlock()
+                self.foregroundSessionLock.lock()
+                if useForeground {
+                    self.foregroundSessionDownloadIds.insert(id)
+                }
+                self.foregroundSessionLock.unlock()
+
+                let activeSession = self.downloadSession(allowsCellularAccess: !wifiOnly, preferForegroundCapable: useForeground)
+                let task = activeSession.downloadTask(with: request)
+                task.taskDescription = id
+                self.setRetryBudget(for: id, retries: retries)
+                self.setTask(task, for: id)
+                self.setTaskGeneration(generation, for: task, in: activeSession)
+                task.resume()
+
+                call.resolve([
+                    "id": id,
+                    "state": "RUNNING",
+                    "progress": 0
+                ])
             }
-            self.foregroundSessionLock.unlock()
-
-            let activeSession = self.downloadSession(allowsCellularAccess: !wifiOnly, preferForegroundCapable: useForeground)
-            let task = activeSession.downloadTask(with: request)
-            task.taskDescription = id
-            self.setRetryBudget(for: id, retries: retries)
-            self.setTask(task, for: id)
-            self.setTaskGeneration(generation, for: task, in: activeSession)
-            task.resume()
-
-            call.resolve([
-                "id": id,
-                "state": "RUNNING",
-                "progress": 0
-            ])
         }
     }
 
@@ -797,23 +803,40 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Download was cancelled")
                 return
             }
-            if !self.skipBatchTaskResumeForTests, !startup.paused {
-                stagedTasks.forEach { $0.task.resume() }
-            }
-            switch self.batchCoordinator.batchStartupResumeOutcome(batchId: batchId, generation: generation) {
-            case .abort:
-                self.discardStagedBatchTasks(stagedTasks, session: batchSession)
-                self.markBatchContinuedProcessingFinished(batchId: batchId, generation: generation, success: false)
-                call.reject("Download was cancelled")
-                return
-            case .proceed(let paused):
-                call.resolve([
-                    "id": batchId,
-                    "state": paused ? "PAUSED" : "RUNNING",
-                    "progress": 0,
-                    "batchGeneration": generation,
-                    "childTaskIds": childRegistrations.map(\.taskId)
-                ])
+            DownloadDestinationStore.shared.flushPersistence { [weak self] in
+                guard let self else {
+                    stagedTasks.forEach { $0.task.cancel() }
+                    call.reject("Download plugin was deallocated before the batch could start")
+                    return
+                }
+                let snapshot = self.batchCoordinator.batchStartupSnapshot(batchId: batchId, generation: generation)
+                guard snapshot.allowed else {
+                    self.discardStagedBatchTasks(stagedTasks, session: batchSession)
+                    self.markBatchContinuedProcessingFinished(batchId: batchId, generation: generation, success: false)
+                    call.reject("Download was cancelled")
+                    return
+                }
+                if !self.skipBatchTaskResumeForTests, !snapshot.paused {
+                    stagedTasks.forEach { $0.task.resume() }
+                }
+                switch self.batchCoordinator.batchStartupResumeOutcome(batchId: batchId, generation: generation) {
+                case .abort:
+                    self.discardStagedBatchTasks(stagedTasks, session: batchSession)
+                    self.markBatchContinuedProcessingFinished(batchId: batchId, generation: generation, success: false)
+                    call.reject("Download was cancelled")
+                    return
+                case .proceed(let paused):
+                    if paused, !snapshot.paused, !self.skipBatchTaskResumeForTests {
+                        stagedTasks.forEach { $0.task.suspend() }
+                    }
+                    call.resolve([
+                        "id": batchId,
+                        "state": paused ? "PAUSED" : "RUNNING",
+                        "progress": 0,
+                        "batchGeneration": generation,
+                        "childTaskIds": childRegistrations.map(\.taskId)
+                    ])
+                }
             }
         }
     }

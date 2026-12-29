@@ -7,41 +7,70 @@ final class DownloadDestinationStore {
 
     private let defaults: UserDefaults
     private let lock = NSLock()
+    private let persistenceQueue = DispatchQueue(label: "CapacitorDownloader.DownloadDestinationStore.persistence")
+    private var destinations: [String: String]
+    private var mutationGeneration: UInt64 = 0
+    private var persistedGeneration: UInt64 = 0
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.destinations = defaults.dictionary(forKey: Self.userDefaultsKey) as? [String: String] ?? [:]
     }
 
     func setDestination(_ destination: String, for id: String) {
         lock.lock()
-        defer { lock.unlock() }
-        var map = destinationsMapUnlocked()
-        map[id] = destination
-        defaults.set(map, forKey: Self.userDefaultsKey)
+        destinations[id] = destination
+        mutationGeneration &+= 1
+        lock.unlock()
+        schedulePersist()
     }
 
     func takeDestination(for id: String) -> String? {
         lock.lock()
-        defer { lock.unlock() }
-        var map = destinationsMapUnlocked()
-        guard let destination = map.removeValue(forKey: id) else {
+        guard let destination = destinations.removeValue(forKey: id) else {
+            lock.unlock()
             return nil
         }
-        defaults.set(map, forKey: Self.userDefaultsKey)
+        mutationGeneration &+= 1
+        lock.unlock()
+        schedulePersist()
         return destination
     }
 
     func removeDestination(for id: String) {
         lock.lock()
-        defer { lock.unlock() }
-        var map = destinationsMapUnlocked()
-        guard map.removeValue(forKey: id) != nil else {
+        guard destinations.removeValue(forKey: id) != nil else {
+            lock.unlock()
             return
         }
-        defaults.set(map, forKey: Self.userDefaultsKey)
+        mutationGeneration &+= 1
+        lock.unlock()
+        schedulePersist()
     }
 
-    private func destinationsMapUnlocked() -> [String: String] {
-        defaults.dictionary(forKey: Self.userDefaultsKey) as? [String: String] ?? [:]
+    internal func flushPersistence(_ completion: @escaping () -> Void) {
+        persistenceQueue.async(execute: completion)
+    }
+
+    private func schedulePersist() {
+        // Persist latest generation outside `lock` so a synchronous UserDefaults.didChangeNotification
+        // observer queued on `.main` cannot deadlock with a main-thread store call, and stale snapshots
+        // cannot overwrite newer mutations.
+        persistenceQueue.async {
+            self.lock.lock()
+            if self.persistedGeneration == self.mutationGeneration {
+                self.lock.unlock()
+                return
+            }
+            let currentGeneration = self.mutationGeneration
+            let snapshot = self.destinations
+            self.lock.unlock()
+
+            self.defaults.set(snapshot, forKey: Self.userDefaultsKey)
+
+            self.lock.lock()
+            self.persistedGeneration = currentGeneration
+            self.lock.unlock()
+        }
     }
 }

@@ -139,6 +139,11 @@ final class DownloadDestinationStoreTests: XCTestCase {
     }
 
     override func tearDown() {
+        let flushed = expectation(description: "destination store persistence flushed")
+        store.flushPersistence {
+            flushed.fulfill()
+        }
+        wait(for: [flushed], timeout: 2.0)
         defaults.removePersistentDomain(forName: "CapacitorDownloaderPluginTests")
         super.tearDown()
     }
@@ -229,6 +234,51 @@ final class DownloadDestinationStoreTests: XCTestCase {
             XCTAssertEqual(taken, [expected])
             XCTAssertNil(store.takeDestination(for: id))
         }
+    }
+
+    func testDidChangeMainQueueObserverDoesNotDeadlockAndPersistsMap() {
+        store.setDestination("files/bg.bin", for: "bg-task")
+        let initialFlushed = expectation(description: "initial persistence flushed")
+        store.flushPersistence {
+            initialFlushed.fulfill()
+        }
+        wait(for: [initialFlushed], timeout: 2.0)
+
+        let observerFired = expectation(description: "UserDefaults didChangeNotification delivered on main queue")
+        observerFired.assertForOverFulfill = false
+        let observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: defaults,
+            queue: .main
+        ) { _ in
+            observerFired.fulfill()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let bgDone = expectation(description: "background take completes")
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertEqual(self.store.takeDestination(for: "bg-task"), "files/bg.bin")
+            bgDone.fulfill()
+        }
+
+        // Calling setDestination on the main thread while the background take posts
+        // UserDefaults.didChangeNotification synchronously to `.main` must not deadlock.
+        let mainDone = expectation(description: "main set completes")
+        DispatchQueue.main.async {
+            self.store.setDestination("files/main.bin", for: "main-task")
+            mainDone.fulfill()
+        }
+
+        wait(for: [bgDone, mainDone, observerFired], timeout: 2.0)
+        let flushed = expectation(description: "destination store persistence flushed")
+        store.flushPersistence {
+            flushed.fulfill()
+        }
+        wait(for: [flushed], timeout: 2.0)
+
+        let reloaded = DownloadDestinationStore(defaults: defaults)
+        XCTAssertNil(reloaded.takeDestination(for: "bg-task"))
+        XCTAssertEqual(reloaded.takeDestination(for: "main-task"), "files/main.bin")
     }
 }
 

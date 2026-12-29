@@ -193,7 +193,9 @@ final class DownloadBackgroundSessionManager: NSObject {
         let entry = pendingFlushCompletionHandlers.remove(at: index)
         flushHandlerLock.unlock()
         entry.fallbackWorkItem?.cancel()
-        DispatchQueue.main.async(execute: entry.handler)
+        DownloadDestinationStore.shared.flushPersistence {
+            DispatchQueue.main.async(execute: entry.handler)
+        }
         return true
     }
 
@@ -204,7 +206,9 @@ final class DownloadBackgroundSessionManager: NSObject {
         flushHandlerLock.unlock()
         for entry in handlers {
             entry.fallbackWorkItem?.cancel()
-            DispatchQueue.main.async(execute: entry.handler)
+            DownloadDestinationStore.shared.flushPersistence {
+                DispatchQueue.main.async(execute: entry.handler)
+            }
         }
     }
 
@@ -266,7 +270,9 @@ final class DownloadBackgroundSessionManager: NSObject {
                 self.enqueueBackgroundCompletionHandlerUntilFlush(handler)
                 return
             }
-            DispatchQueue.main.async(execute: handler)
+            DownloadDestinationStore.shared.flushPersistence {
+                DispatchQueue.main.async(execute: handler)
+            }
         }
     }
 

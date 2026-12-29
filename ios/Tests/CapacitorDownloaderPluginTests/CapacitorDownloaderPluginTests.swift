@@ -411,6 +411,55 @@ final class DownloadSingleStartupTests: XCTestCase {
         wait(for: [stopResolved], timeout: 2.0)
         XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
     }
+
+    func testBatchStartupReservesChildIdDuringPersistenceFlush() {
+        let suiteName = "CapacitorDownloaderPluginTests.batchReserve"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("failed to create suite defaults")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let plugin = CapacitorDownloaderPlugin(batchStore: DownloadBatchStore(defaults: defaults))
+        plugin.load()
+        plugin.skipBatchTaskResumeForTests = true
+        let releasePersistence = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
+        defer { releasePersistence() }
+        let batchResolved = expectation(description: "batch resolved")
+        let singleRejected = expectation(description: "single rejected")
+        let files: JSArray = [["url": "https://example.invalid/a.bin", "destination": "batch-reserve-0.bin"]]
+        guard let batchCall = CAPPluginCall(
+            callbackId: "batch-reserve-call",
+            methodName: "download",
+            options: ["id": "batch-reserve", "files": files],
+            success: { _, _ in batchResolved.fulfill() },
+            error: { XCTFail("batch should resolve: \($0?.message ?? "unknown")") }
+        ) else {
+            return XCTFail("failed to create batch CAPPluginCall")
+        }
+        plugin.download(batchCall)
+        guard let gen = plugin.batchCoordinatorForTests.generation(for: "batch-reserve") else {
+            return XCTFail("expected active batch generation")
+        }
+        let childId = plugin.batchCoordinatorForTests
+            .fileTaskId(batchId: "batch-reserve", generation: gen, fileIndex: 0)
+        guard let singleCall = CAPPluginCall(
+            callbackId: "batch-reserve-collision",
+            methodName: "download",
+            options: ["id": childId, "url": "https://example.invalid/b.bin", "destination": "collision.bin"],
+            success: { _, _ in XCTFail("single download reusing reserved child id must reject") },
+            error: { error in
+                XCTAssertEqual(error?.message, "Download already exists")
+                singleRejected.fulfill()
+            }
+        ) else {
+            return XCTFail("failed to create single CAPPluginCall")
+        }
+        plugin.download(singleCall)
+        wait(for: [singleRejected], timeout: 2.0)
+        releasePersistence()
+        wait(for: [batchResolved], timeout: 2.0)
+        plugin.tearDownBatchForTests(batchId: "batch-reserve")
+    }
 }
 
 final class DownloadBatchProgressTests: XCTestCase {

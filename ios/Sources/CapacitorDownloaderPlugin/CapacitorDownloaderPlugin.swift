@@ -809,16 +809,30 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Download plugin was deallocated before the batch could start")
                 return
             }
-            if continuedRequest != nil, useForeground {
-                self.setContinuedProcessingGeneration(downloadId: batchId, generation: generation)
-            }
             guard self.batchCoordinator.batchStartupSnapshot(batchId: batchId, generation: generation).allowed else {
                 self.tasksLock.lock()
                 self.pendingDownloadStarts.subtract(childIds)
                 self.tasksLock.unlock()
-                self.markContinuedProcessingFinished(downloadId: batchId, success: false)
+                if continuedRequest != nil, useForeground {
+                    self.continuedProcessingGenerationsLock.lock()
+                    let currentGen = self.continuedProcessingGenerations[batchId]
+                    let ownsContinued = currentGen == nil || currentGen == generation
+                    if currentGen == generation {
+                        self.continuedProcessingGenerations.removeValue(forKey: batchId)
+                    }
+                    self.continuedProcessingGenerationsLock.unlock()
+                    if ownsContinued {
+                        self.continuedProcessing.finish(downloadId: batchId, success: false)
+                        self.foregroundSessionLock.lock()
+                        self.foregroundSessionDownloadIds.remove(batchId)
+                        self.foregroundSessionLock.unlock()
+                    }
+                }
                 call.reject("Download was cancelled")
                 return
+            }
+            if continuedRequest != nil, useForeground {
+                self.setContinuedProcessingGeneration(downloadId: batchId, generation: generation)
             }
             let batchSession = self.downloadSession(allowsCellularAccess: !wifiOnly, preferForegroundCapable: useForeground)
             var stagedTasks: [(taskId: String, task: URLSessionDownloadTask)] = []
@@ -919,7 +933,18 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Ends the continued processing task of a batch and forgets which of its transfers ran in the in-process session,
     /// by their id prefix since a batch that succeeded has already unregistered them.
     private func markBatchContinuedProcessingFinished(batchId: String, generation: UInt64, success: Bool) {
-        markContinuedProcessingFinished(downloadId: batchId, success: success)
+        continuedProcessingGenerationsLock.lock()
+        let matchesGeneration = continuedProcessingGenerations[batchId] == generation
+        if matchesGeneration {
+            continuedProcessingGenerations.removeValue(forKey: batchId)
+        }
+        continuedProcessingGenerationsLock.unlock()
+        if matchesGeneration {
+            continuedProcessing.finish(downloadId: batchId, success: success)
+            foregroundSessionLock.lock()
+            foregroundSessionDownloadIds.remove(batchId)
+            foregroundSessionLock.unlock()
+        }
         let childIdPrefix = batchCoordinator.fileTaskId(batchId: batchId, generation: generation, fileIndex: 0).dropLast()
         foregroundSessionLock.lock()
         foregroundSessionDownloadIds = foregroundSessionDownloadIds.filter { !$0.hasPrefix(childIdPrefix) }

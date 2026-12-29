@@ -86,6 +86,9 @@ public class DownloadConnectionRetryTest {
                 new IOException("outer", new IOException("Could not create destination directory", new EOFException()))
             )
         );
+        EOFException eofWrappingFilesystem = new EOFException();
+        eofWrappingFilesystem.initCause(new IOException("Could not move downloaded file into place"));
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(eofWrappingFilesystem));
     }
 
     @Test

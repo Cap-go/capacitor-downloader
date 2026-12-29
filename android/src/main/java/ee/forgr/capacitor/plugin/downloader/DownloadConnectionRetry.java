@@ -38,17 +38,18 @@ final class DownloadConnectionRetry {
             return false;
         }
         Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        boolean retryable = false;
         Throwable current = error;
         while (current != null && visited.add(current)) {
             if (isFilesystemIoMessage(current.getMessage())) {
                 return false;
             }
-            if (current instanceof IOException ioError && isDirectRetryableConnectionFailure(ioError)) {
-                return true;
+            if (!retryable && current instanceof IOException ioError && isDirectRetryableConnectionFailure(ioError)) {
+                retryable = true;
             }
             current = current.getCause();
         }
-        return false;
+        return retryable;
     }
 
     private static boolean isDirectRetryableConnectionFailure(IOException error) {

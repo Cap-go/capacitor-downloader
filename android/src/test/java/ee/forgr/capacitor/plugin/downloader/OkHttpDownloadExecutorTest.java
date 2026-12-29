@@ -27,7 +27,6 @@ import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -655,7 +654,7 @@ public class OkHttpDownloadExecutorTest {
                                 while (in.read() != -1) {
                                     // Drain remaining client frames until client closes.
                                 }
-                            } catch (SocketTimeoutException ignored) {
+                            } catch (IOException ignored) {
                                 // Proceed after sending FIN.
                             }
                         } else {
@@ -669,7 +668,7 @@ public class OkHttpDownloadExecutorTest {
                                     if (in.read() == -1) {
                                         break;
                                     }
-                                } catch (SocketTimeoutException ignored) {
+                                } catch (IOException ignored) {
                                     break;
                                 }
                             }

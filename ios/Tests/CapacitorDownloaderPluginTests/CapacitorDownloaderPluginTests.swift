@@ -306,6 +306,108 @@ final class DownloadDestinationStoreTests: XCTestCase {
     }
 }
 
+final class DownloadSingleStartupTests: XCTestCase {
+    override func tearDown() {
+        let flushed = expectation(description: "shared destination store flushed")
+        DownloadDestinationStore.shared.flushPersistence {
+            flushed.fulfill()
+        }
+        wait(for: [flushed], timeout: 2.0)
+        super.tearDown()
+    }
+
+    func testSingleDownloadImmediateStopFindsAndCancelsTask() {
+        let plugin = CapacitorDownloaderPlugin()
+        plugin.load()
+        let downloadId = "single-immediate-stop"
+        let downloadSettled = expectation(description: "download settled")
+        let stopResolved = expectation(description: "stop resolved")
+
+        guard let downloadCall = CAPPluginCall(
+            callbackId: "single-stop-download",
+            methodName: "download",
+            options: [
+                "id": downloadId,
+                "url": "https://example.invalid/file.bin",
+                "destination": "single-immediate-stop.bin"
+            ],
+            success: { _, _ in
+                downloadSettled.fulfill()
+            },
+            error: { error in
+                XCTAssertEqual(error?.message, "Download was cancelled")
+                downloadSettled.fulfill()
+            }
+        ), let stopCall = CAPPluginCall(
+            callbackId: "single-stop-call",
+            methodName: "stop",
+            options: ["id": downloadId],
+            success: { _, _ in
+                stopResolved.fulfill()
+            },
+            error: { error in
+                XCTFail("stop should find task immediately: \(error?.message ?? "unknown")")
+            }
+        ) else {
+            XCTFail("failed to create CAPPluginCall")
+            return
+        }
+
+        plugin.download(downloadCall)
+        plugin.stop(stopCall)
+
+        wait(for: [stopResolved, downloadSettled], timeout: 5.0)
+        XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
+    }
+
+    func testSingleDownloadImmediatePauseAndStopFindsTask() {
+        let plugin = CapacitorDownloaderPlugin()
+        plugin.load()
+        let downloadId = "single-immediate-pause"
+        let downloadResolved = expectation(description: "download resolved")
+        let pauseResolved = expectation(description: "pause resolved")
+        let stopResolved = expectation(description: "stop resolved")
+
+        guard let downloadCall = CAPPluginCall(
+            callbackId: "single-pause-download",
+            methodName: "download",
+            options: [
+                "id": downloadId,
+                "url": "https://example.invalid/file.bin",
+                "destination": "single-immediate-pause.bin"
+            ],
+            success: { result, _ in
+                XCTAssertEqual(result?.data?["state"] as? String, "PAUSED")
+                downloadResolved.fulfill()
+            },
+            error: { XCTFail("download should resolve paused: \($0?.message ?? "unknown")") }
+        ), let pauseCall = CAPPluginCall(
+            callbackId: "single-pause-call",
+            methodName: "pause",
+            options: ["id": downloadId],
+            success: { _, _ in pauseResolved.fulfill() },
+            error: { XCTFail("pause should find task immediately: \($0?.message ?? "unknown")") }
+        ), let stopCall = CAPPluginCall(
+            callbackId: "single-pause-stop-call",
+            methodName: "stop",
+            options: ["id": downloadId],
+            success: { _, _ in stopResolved.fulfill() },
+            error: { XCTFail("stop should clean up paused task: \($0?.message ?? "unknown")") }
+        ) else {
+            XCTFail("failed to create CAPPluginCall")
+            return
+        }
+
+        plugin.download(downloadCall)
+        plugin.pause(pauseCall)
+
+        wait(for: [pauseResolved, downloadResolved], timeout: 5.0)
+        plugin.stop(stopCall)
+        wait(for: [stopResolved], timeout: 5.0)
+        XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
+    }
+}
+
 final class DownloadBatchProgressTests: XCTestCase {
     private var batchDefaults: UserDefaults!
 

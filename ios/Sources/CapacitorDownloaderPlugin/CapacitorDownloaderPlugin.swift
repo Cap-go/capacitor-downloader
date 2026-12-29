@@ -168,6 +168,10 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         tasksLock.lock()
         defer { tasksLock.unlock() }
         tasks[id] = task
+        if let pendingTask = pendingPersistenceStarts[id], pendingTask !== task {
+            pendingPersistenceStarts.removeValue(forKey: id)
+            pendingPersistencePausedIds.remove(id)
+        }
     }
 
     private func getTask(for id: String) -> URLSessionDownloadTask? {
@@ -651,6 +655,9 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 let stillCurrent = self.tasks[id] === task && self.pendingPersistenceStarts[id] === task
                 if stillCurrent {
                     self.pendingPersistenceStarts.removeValue(forKey: id)
+                } else if self.pendingPersistenceStarts[id] === task {
+                    self.pendingPersistenceStarts.removeValue(forKey: id)
+                    self.pendingPersistencePausedIds.remove(id)
                 }
                 let startPaused = stillCurrent ? (self.pendingPersistencePausedIds.remove(id) != nil) : false
                 if stillCurrent, !startPaused {
@@ -659,6 +666,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.tasksLock.unlock()
 
                 guard stillCurrent else {
+                    task.cancel()
                     call.reject("Download was cancelled")
                     return
                 }
@@ -928,7 +936,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             call.resolve()
             return
         }
-        if pendingPersistenceStarts[id] != nil {
+        if let pendingTask = pendingPersistenceStarts[id], tasks[id] === pendingTask {
             pendingPersistencePausedIds.insert(id)
             tasksLock.unlock()
             call.resolve()
@@ -963,7 +971,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             call.resolve()
             return
         }
-        if pendingPersistenceStarts[id] != nil {
+        if let pendingTask = pendingPersistenceStarts[id], tasks[id] === pendingTask {
             pendingPersistencePausedIds.remove(id)
             tasksLock.unlock()
             call.resolve()

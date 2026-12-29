@@ -1,25 +1,80 @@
 import BackgroundTasks
 import Foundation
 
+internal final class DownloadContinuedProcessingTaskHandle {
+    private let reportProgressHandler: (Double) -> Void
+    private let completeHandler: (Bool) -> Void
+    private let setExpirationHandlerBlock: (@escaping () -> Void) -> Void
+
+    init(
+        reportProgress: @escaping (Double) -> Void,
+        complete: @escaping (Bool) -> Void,
+        setExpirationHandler: @escaping (@escaping () -> Void) -> Void
+    ) {
+        self.reportProgressHandler = reportProgress
+        self.completeHandler = complete
+        self.setExpirationHandlerBlock = setExpirationHandler
+    }
+
+    func reportProgress(_ fraction: Double) {
+        reportProgressHandler(fraction)
+    }
+
+    func complete(success: Bool) {
+        completeHandler(success)
+    }
+
+    func setExpirationHandler(_ handler: @escaping () -> Void) {
+        setExpirationHandlerBlock(handler)
+    }
+}
+
 /// Optional iOS 26+ BGContinuedProcessingTask wrapper so progress stays visible while the device is locked.
 final class DownloadContinuedProcessingCoordinator {
     static var permittedIdentifierPattern: String {
         DownloadSessionIdentifiers.continuedProcessingPermittedIdentifierPattern()
     }
 
-    private let lock = NSLock()
-    private var activeTasks: [String: Any] = [:]
-    private var totalUnitCounts: [String: Int64] = [:]
-
-    var onDownloadExpired: ((String) -> Void)?
+    struct TaskKey: Hashable {
+        let downloadId: String
+        let generation: UInt64?
+    }
 
     struct Request {
         let title: String
         let subtitle: String?
     }
 
+    fileprivate final class Submission {
+        var finishedSuccess: Bool?
+        var handle: DownloadContinuedProcessingTaskHandle?
+    }
+
+    internal typealias TestingSubmitHandler = (
+        _ downloadId: String,
+        _ generation: UInt64?,
+        _ request: Request,
+        _ launch: @escaping (DownloadContinuedProcessingTaskHandle) -> Void,
+        _ fallback: @escaping () -> Void
+    ) -> Void
+
+    private let lock = NSLock()
+    private var activeSubmissions: [TaskKey: Submission] = [:]
+
+    var onDownloadExpired: ((String, UInt64?) -> Void)?
+    internal var testingSubmitHandler: TestingSubmitHandler?
+
     func beginIfPossible(
         downloadId: String,
+        request: Request?,
+        onReady: @escaping (_ useForegroundCapableSession: Bool) -> Void
+    ) {
+        beginIfPossible(downloadId: downloadId, generation: nil, request: request, onReady: onReady)
+    }
+
+    func beginIfPossible(
+        downloadId: String,
+        generation: UInt64?,
         request: Request?,
         onReady: @escaping (_ useForegroundCapableSession: Bool) -> Void
     ) {
@@ -28,61 +83,78 @@ final class DownloadContinuedProcessingCoordinator {
             return
         }
 
+        let key = TaskKey(downloadId: downloadId, generation: generation)
+        if let testingSubmitHandler = testingSubmitHandler {
+            let submission = registerSubmission(for: key)
+            let completeOnce = makeCompleteOnce(onReady)
+            testingSubmitHandler(
+                downloadId,
+                generation,
+                request,
+                { [weak self] handle in
+                    guard let self else {
+                        handle.complete(success: false)
+                        completeOnce(false)
+                        return
+                    }
+                    completeOnce(self.activate(handle: handle, key: key, submission: submission))
+                },
+                { completeOnce(false) }
+            )
+            return
+        }
+
         if #available(iOS 26.0, *) {
-            submitContinuedTask(downloadId: downloadId, request: request, onReady: onReady)
+            let submission = registerSubmission(for: key)
+            submitContinuedTask(key: key, submission: submission, request: request, onReady: onReady)
         } else {
             onReady(false)
         }
     }
 
     func reportProgress(downloadId: String, fraction: Double) {
-        guard #available(iOS 26.0, *) else {
-            return
-        }
-        reportContinuedProgress(downloadId: downloadId, fraction: fraction)
+        reportProgress(downloadId: downloadId, generation: nil, fraction: fraction)
+    }
+
+    func reportProgress(downloadId: String, generation: UInt64?, fraction: Double) {
+        let key = TaskKey(downloadId: downloadId, generation: generation)
+        lock.lock()
+        let handle = activeSubmissions[key]?.handle
+        lock.unlock()
+        handle?.reportProgress(fraction)
     }
 
     func finish(downloadId: String, success: Bool) {
+        finish(downloadId: downloadId, generation: nil, success: success)
+    }
+
+    func finish(downloadId: String, generation: UInt64?, success: Bool) {
+        let key = TaskKey(downloadId: downloadId, generation: generation)
         lock.lock()
-        let taskAny = activeTasks.removeValue(forKey: downloadId)
-        totalUnitCounts.removeValue(forKey: downloadId)
-        lock.unlock()
-        if #available(iOS 26.0, *) {
-            finishContinuedTask(taskAny, success: success)
+        let submission = activeSubmissions.removeValue(forKey: key)
+        var handle: DownloadContinuedProcessingTaskHandle?
+        if let submission, submission.finishedSuccess == nil {
+            submission.finishedSuccess = success
+            handle = submission.handle
+            submission.handle = nil
         }
+        lock.unlock()
+        handle?.complete(success: success)
     }
 
-    @available(iOS 26.0, *)
-    private func reportContinuedProgress(downloadId: String, fraction: Double) {
+    internal func hasActiveSubmissionForTests(downloadId: String, generation: UInt64? = nil) -> Bool {
+        let key = TaskKey(downloadId: downloadId, generation: generation)
         lock.lock()
-        let task = activeTasks[downloadId] as? BGContinuedProcessingTask
-        let totalUnitCount = totalUnitCounts[downloadId] ?? 1
-        lock.unlock()
-        guard let task else {
-            return
-        }
-        let clamped = min(max(fraction, 0), 1)
-        task.progress.completedUnitCount = Int64(Double(totalUnitCount) * clamped)
+        defer { lock.unlock() }
+        return activeSubmissions[key] != nil
     }
 
-    @available(iOS 26.0, *)
-    private func finishContinuedTask(_ taskAny: Any?, success: Bool) {
-        guard let task = taskAny as? BGContinuedProcessingTask else {
-            return
-        }
-        task.setTaskCompleted(success: success)
-    }
-
-    @available(iOS 26.0, *)
-    private func submitContinuedTask(
-        downloadId: String,
-        request: Request,
-        onReady: @escaping (_ useForegroundCapableSession: Bool) -> Void
-    ) {
-        let identifier = DownloadSessionIdentifiers.continuedProcessingTaskIdentifier()
+    private func makeCompleteOnce(
+        _ onReady: @escaping (_ useForegroundCapableSession: Bool) -> Void
+    ) -> (_ useForeground: Bool) -> Void {
         let launchLock = NSLock()
         var completed = false
-        let completeOnce: (_ useForegroundCapableSession: Bool) -> Void = { useForeground in
+        return { useForeground in
             launchLock.lock()
             defer { launchLock.unlock() }
             if completed {
@@ -91,24 +163,133 @@ final class DownloadContinuedProcessingCoordinator {
             completed = true
             onReady(useForeground)
         }
-        var fallback: DispatchWorkItem!
-        fallback = DispatchWorkItem {
-            completeOnce(false)
+    }
+
+    private func registerSubmission(for key: TaskKey) -> Submission {
+        let submission = Submission()
+        lock.lock()
+        let replaced = activeSubmissions.updateValue(submission, forKey: key)
+        var replacedHandle: DownloadContinuedProcessingTaskHandle?
+        if let replaced, replaced.finishedSuccess == nil {
+            replaced.finishedSuccess = false
+            replacedHandle = replaced.handle
+            replaced.handle = nil
         }
+        lock.unlock()
+        replacedHandle?.complete(success: false)
+        return submission
+    }
+
+    private func discardSubmission(key: TaskKey, submission: Submission) {
+        lock.lock()
+        if activeSubmissions[key] === submission {
+            activeSubmissions.removeValue(forKey: key)
+        }
+        var handle: DownloadContinuedProcessingTaskHandle?
+        if submission.finishedSuccess == nil {
+            submission.finishedSuccess = false
+            handle = submission.handle
+            submission.handle = nil
+        }
+        lock.unlock()
+        handle?.complete(success: false)
+    }
+
+    private func activate(
+        handle: DownloadContinuedProcessingTaskHandle,
+        key: TaskKey,
+        submission: Submission
+    ) -> Bool {
+        lock.lock()
+        if let earlySuccess = submission.finishedSuccess {
+            lock.unlock()
+            handle.complete(success: earlySuccess)
+            return false
+        }
+        submission.handle = handle
+        let onExpired = onDownloadExpired
+        lock.unlock()
+        handle.setExpirationHandler { [weak self] in
+            self?.handleExpiration(key: key, submission: submission, onExpired: onExpired)
+        }
+        return true
+    }
+
+    private func handleExpiration(
+        key: TaskKey,
+        submission: Submission,
+        onExpired: ((String, UInt64?) -> Void)?
+    ) {
+        lock.lock()
+        guard submission.finishedSuccess == nil else {
+            lock.unlock()
+            return
+        }
+        submission.finishedSuccess = false
+        if activeSubmissions[key] === submission {
+            activeSubmissions.removeValue(forKey: key)
+        }
+        let handle = submission.handle
+        submission.handle = nil
+        lock.unlock()
+        onExpired?(key.downloadId, key.generation)
+        handle?.complete(success: false)
+    }
+}
+
+private extension DownloadContinuedProcessingCoordinator {
+    @available(iOS 26.0, *)
+    func makeTaskHandle(for continued: BGContinuedProcessingTask) -> DownloadContinuedProcessingTaskHandle {
+        continued.progress.totalUnitCount = 1_000
+        continued.progress.completedUnitCount = 0
+        return DownloadContinuedProcessingTaskHandle(
+            reportProgress: { fraction in
+                let clamped = min(max(fraction, 0), 1)
+                continued.progress.completedUnitCount = Int64(Double(1_000) * clamped)
+            },
+            complete: { success in
+                continued.setTaskCompleted(success: success)
+            },
+            setExpirationHandler: { handler in
+                continued.expirationHandler = handler
+            }
+        )
+    }
+
+    @available(iOS 26.0, *)
+    func submitContinuedTask(
+        key: TaskKey,
+        submission: Submission,
+        request: Request,
+        onReady: @escaping (_ useForegroundCapableSession: Bool) -> Void
+    ) {
+        let identifier = DownloadSessionIdentifiers.continuedProcessingTaskIdentifier()
+        let completeOnce = makeCompleteOnce(onReady)
+        let fallback = DispatchWorkItem { completeOnce(false) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: fallback)
 
-        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { [weak self] task in
+        let registered = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: identifier,
+            using: nil
+        ) { [weak self] task in
             fallback.cancel()
             guard let continued = task as? BGContinuedProcessingTask else {
                 task.setTaskCompleted(success: false)
+                self?.discardSubmission(key: key, submission: submission)
                 completeOnce(false)
                 return
             }
-            self?.activate(task: continued, downloadId: downloadId)
-            completeOnce(true)
+            guard let self else {
+                continued.setTaskCompleted(success: false)
+                completeOnce(false)
+                return
+            }
+            let handle = self.makeTaskHandle(for: continued)
+            completeOnce(self.activate(handle: handle, key: key, submission: submission))
         }
         guard registered else {
             fallback.cancel()
+            discardSubmission(key: key, submission: submission)
             completeOnce(false)
             return
         }
@@ -123,22 +304,8 @@ final class DownloadContinuedProcessingCoordinator {
             try BGTaskScheduler.shared.submit(processingRequest)
         } catch {
             fallback.cancel()
+            discardSubmission(key: key, submission: submission)
             completeOnce(false)
         }
-    }
-
-    @available(iOS 26.0, *)
-    private func activate(task: BGContinuedProcessingTask, downloadId: String) {
-        lock.lock()
-        activeTasks[downloadId] = task
-        totalUnitCounts[downloadId] = 1_000
-        task.progress.totalUnitCount = 1_000
-        task.progress.completedUnitCount = 0
-        let onExpired = onDownloadExpired
-        task.expirationHandler = { [weak self] in
-            onExpired?(downloadId)
-            self?.finish(downloadId: downloadId, success: false)
-        }
-        lock.unlock()
     }
 }

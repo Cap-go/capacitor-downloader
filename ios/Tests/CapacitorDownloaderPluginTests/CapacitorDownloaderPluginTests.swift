@@ -461,6 +461,62 @@ final class DownloadSingleStartupTests: XCTestCase {
         plugin.tearDownBatchForTests(batchId: "batch-reserve")
     }
 
+}
+
+private final class RecordedContinuedTask {
+    private let lock = NSLock()
+    private(set) var completions: [Bool] = []
+    private var expirationHandler: (() -> Void)?
+
+    lazy var handle = DownloadContinuedProcessingTaskHandle(
+        reportProgress: { _ in },
+        complete: { [weak self] success in
+            self?.recordCompletion(success)
+        },
+        setExpirationHandler: { [weak self] handler in
+            self?.setExpiration(handler)
+        }
+    )
+
+    private func recordCompletion(_ success: Bool) {
+        lock.lock()
+        completions.append(success)
+        lock.unlock()
+    }
+
+    private func setExpiration(_ handler: @escaping () -> Void) {
+        lock.lock()
+        expirationHandler = handler
+        lock.unlock()
+    }
+
+    func triggerExpiration() {
+        lock.lock()
+        let handler = expirationHandler
+        lock.unlock()
+        handler?()
+    }
+}
+
+private struct PendingContinuedSubmission {
+    let generation: UInt64?
+    let launch: (DownloadContinuedProcessingTaskHandle) -> Void
+    let fallback: () -> Void
+}
+
+final class DownloadContinuedProcessingTests: XCTestCase {
+    private func makePlugin(suiteName: String) -> (CapacitorDownloaderPlugin, UserDefaults)? {
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("defaults failed")
+            return nil
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        let plugin = CapacitorDownloaderPlugin(batchStore: DownloadBatchStore(defaults: defaults))
+        plugin.load()
+        plugin.skipBatchTaskResumeForTests = true
+        return (plugin, defaults)
+    }
+
     private func makeContinuedBatchCall(
         callbackId: String,
         batchId: String,
@@ -501,48 +557,211 @@ final class DownloadSingleStartupTests: XCTestCase {
         )
     }
 
-    func testBatchContinuedProcessingGenerationTracksFallbackAndIgnoresStaleAbort() {
-        let suiteName = "CapacitorDownloaderPluginTests.continuedGen"
-        guard let defaults = UserDefaults(suiteName: suiteName) else { return XCTFail("defaults failed") }
-        defaults.removePersistentDomain(forName: suiteName)
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let plugin = CapacitorDownloaderPlugin(batchStore: DownloadBatchStore(defaults: defaults))
-        plugin.load()
-        plugin.skipBatchTaskResumeForTests = true
-        let releasePersistence = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
-        defer { releasePersistence() }
-        let batchId = "batch-cp-gen"
+    func testRestartBeforeFirstLaunchFinishesOldTaskAndPreservesNewBatch() {
+        let suiteName = "DownloadContinuedProcessingTests.restart"
+        guard let (plugin, defaults) = makePlugin(suiteName: suiteName) else { return }
+        defer {
+            plugin.continuedProcessingForTests.testingSubmitHandler = nil
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        var submissions: [PendingContinuedSubmission] = []
+        plugin.continuedProcessingForTests.testingSubmitHandler = { _, generation, _, launch, fallback in
+            submissions.append(PendingContinuedSubmission(generation: generation, launch: launch, fallback: fallback))
+        }
+        let batchId = "batch-cp-restart"
         let (batchOneDone, stopOneDone) = (expectation(description: "batchOne"), expectation(description: "stopOne"))
         let (batchTwoDone, stopTwoDone) = (expectation(description: "batchTwo"), expectation(description: "stopTwo"))
         guard
             let batchOne = makeContinuedBatchCall(
-                callbackId: "cp-one", batchId: batchId, destination: "cp-gen-1.bin",
+                callbackId: "cp-1", batchId: batchId, destination: "cp-r-1.bin",
                 expectCancel: true, done: batchOneDone
             ),
-            let stopOne = makeStopCall(callbackId: "stop-one", batchId: batchId, done: stopOneDone),
+            let stopOne = makeStopCall(callbackId: "stop-1", batchId: batchId, done: stopOneDone),
             let batchTwo = makeContinuedBatchCall(
-                callbackId: "cp-two", batchId: batchId, destination: "cp-gen-2.bin",
+                callbackId: "cp-2", batchId: batchId, destination: "cp-r-2.bin",
                 expectCancel: false, done: batchTwoDone
             ),
-            let stopTwo = makeStopCall(callbackId: "stop-two", batchId: batchId, done: stopTwoDone)
+            let stopTwo = makeStopCall(callbackId: "stop-2", batchId: batchId, done: stopTwoDone)
         else { return XCTFail("call init failed") }
+
         plugin.download(batchOne)
-        let genOne = plugin.batchCoordinatorForTests.generation(for: batchId)
-        XCTAssertNotNil(genOne)
-        XCTAssertEqual(plugin.testing_continuedProcessingGeneration(for: batchId), genOne)
         plugin.stop(stopOne)
         wait(for: [stopOneDone], timeout: 2.0)
-        XCTAssertNil(plugin.testing_continuedProcessingGeneration(for: batchId))
         plugin.download(batchTwo)
-        let genTwo = plugin.batchCoordinatorForTests.generation(for: batchId)
-        XCTAssertNotEqual(genTwo, genOne)
-        XCTAssertEqual(plugin.testing_continuedProcessingGeneration(for: batchId), genTwo)
-        releasePersistence()
-        wait(for: [batchOneDone, batchTwoDone], timeout: 2.0)
-        XCTAssertEqual(plugin.testing_continuedProcessingGeneration(for: batchId), genTwo)
+        XCTAssertEqual(submissions.count, 2)
+        XCTAssertNotEqual(submissions[0].generation, submissions[1].generation)
+
+        let taskOne = RecordedContinuedTask()
+        let taskTwo = RecordedContinuedTask()
+        submissions[0].launch(taskOne.handle)
+        wait(for: [batchOneDone], timeout: 2.0)
+        XCTAssertEqual(taskOne.completions, [false])
+        XCTAssertTrue(plugin.continuedProcessingForTests.hasActiveSubmissionForTests(
+            downloadId: batchId,
+            generation: submissions[1].generation
+        ))
+
+        submissions[1].launch(taskTwo.handle)
+        wait(for: [batchTwoDone], timeout: 2.0)
+        XCTAssertEqual(taskTwo.completions, [])
+        taskOne.triggerExpiration()
+        XCTAssertEqual(plugin.batchCoordinatorForTests.generation(for: batchId), submissions[1].generation)
+        XCTAssertEqual(taskTwo.completions, [])
+
         plugin.stop(stopTwo)
         wait(for: [stopTwoDone], timeout: 2.0)
-        XCTAssertNil(plugin.testing_continuedProcessingGeneration(for: batchId))
+        XCTAssertEqual(taskTwo.completions, [false])
+    }
+
+    func testAbortedLaunchAfterCoordinatorRemovalFinishesOwnTaskWithoutTouchingReplacement() {
+        let suiteName = "DownloadContinuedProcessingTests.abortLaunch"
+        guard let (plugin, defaults) = makePlugin(suiteName: suiteName) else { return }
+        defer {
+            plugin.continuedProcessingForTests.testingSubmitHandler = nil
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        var submissions: [PendingContinuedSubmission] = []
+        plugin.continuedProcessingForTests.testingSubmitHandler = { _, generation, _, launch, fallback in
+            submissions.append(PendingContinuedSubmission(generation: generation, launch: launch, fallback: fallback))
+        }
+        let batchId = "batch-cp-abort"
+        let (batchOneDone, batchTwoDone) = (expectation(description: "batchOne"), expectation(description: "batchTwo"))
+        let stopTwoDone = expectation(description: "stopTwo")
+        guard
+            let batchOne = makeContinuedBatchCall(
+                callbackId: "abort-1", batchId: batchId, destination: "cp-a-1.bin",
+                expectCancel: true, done: batchOneDone
+            ),
+            let batchTwo = makeContinuedBatchCall(
+                callbackId: "abort-2", batchId: batchId, destination: "cp-a-2.bin",
+                expectCancel: false, done: batchTwoDone
+            ),
+            let stopTwo = makeStopCall(callbackId: "stop-2", batchId: batchId, done: stopTwoDone)
+        else { return XCTFail("call init failed") }
+
+        plugin.download(batchOne)
+        guard let genOne = plugin.batchCoordinatorForTests.generation(for: batchId) else {
+            return XCTFail("missing genOne")
+        }
+        _ = plugin.batchCoordinatorForTests.removeBatch(batchId: batchId, generation: genOne, unregisterChildren: true)
+
+        plugin.download(batchTwo)
+        let taskTwo = RecordedContinuedTask()
+        submissions[1].launch(taskTwo.handle)
+        wait(for: [batchTwoDone], timeout: 2.0)
+
+        let taskOne = RecordedContinuedTask()
+        submissions[0].launch(taskOne.handle)
+        wait(for: [batchOneDone], timeout: 2.0)
+        XCTAssertEqual(taskOne.completions, [false])
+        XCTAssertFalse(plugin.continuedProcessingForTests.hasActiveSubmissionForTests(
+            downloadId: batchId,
+            generation: genOne
+        ))
+        taskOne.triggerExpiration()
+        XCTAssertEqual(plugin.batchCoordinatorForTests.generation(for: batchId), submissions[1].generation)
+        XCTAssertEqual(taskTwo.completions, [])
+
+        plugin.stop(stopTwo)
+        wait(for: [stopTwoDone], timeout: 2.0)
+        XCTAssertEqual(taskTwo.completions, [false])
+    }
+
+    func testLateLaunchAfterFallbackFinishesOnceOnStopOrImmediateLateArrival() {
+        let suiteName = "DownloadContinuedProcessingTests.lateLaunch"
+        guard let (plugin, defaults) = makePlugin(suiteName: suiteName) else { return }
+        defer {
+            plugin.continuedProcessingForTests.testingSubmitHandler = nil
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        var submissions: [PendingContinuedSubmission] = []
+        plugin.continuedProcessingForTests.testingSubmitHandler = { _, generation, _, launch, fallback in
+            submissions.append(PendingContinuedSubmission(generation: generation, launch: launch, fallback: fallback))
+        }
+        let (doneA, stopA) = (expectation(description: "doneA"), expectation(description: "stopA"))
+        guard
+            let callA = makeContinuedBatchCall(
+                callbackId: "late-a", batchId: "batch-late-a", destination: "cp-la.bin",
+                expectCancel: false, done: doneA
+            ),
+            let stopCallA = makeStopCall(callbackId: "stop-a", batchId: "batch-late-a", done: stopA)
+        else { return XCTFail("call init failed") }
+
+        plugin.download(callA)
+        submissions[0].fallback()
+        wait(for: [doneA], timeout: 2.0)
+        let taskA = RecordedContinuedTask()
+        submissions[0].launch(taskA.handle)
+        XCTAssertEqual(taskA.completions, [])
+        plugin.stop(stopCallA)
+        wait(for: [stopA], timeout: 2.0)
+        XCTAssertEqual(taskA.completions, [false])
+
+        let (doneB, stopB) = (expectation(description: "doneB"), expectation(description: "stopB"))
+        guard
+            let callB = makeContinuedBatchCall(
+                callbackId: "late-b", batchId: "batch-late-b", destination: "cp-lb.bin",
+                expectCancel: false, done: doneB
+            ),
+            let stopCallB = makeStopCall(callbackId: "stop-b", batchId: "batch-late-b", done: stopB)
+        else { return XCTFail("call init failed") }
+
+        plugin.download(callB)
+        submissions[1].fallback()
+        wait(for: [doneB], timeout: 2.0)
+        plugin.stop(stopCallB)
+        wait(for: [stopB], timeout: 2.0)
+        let taskB = RecordedContinuedTask()
+        submissions[1].launch(taskB.handle)
+        XCTAssertEqual(taskB.completions, [false])
+    }
+
+    func testExpirationFailsActiveBatchOnceAndIgnoresSupersededGeneration() {
+        let suiteName = "DownloadContinuedProcessingTests.expiry"
+        guard let (plugin, defaults) = makePlugin(suiteName: suiteName) else { return }
+        defer {
+            plugin.continuedProcessingForTests.testingSubmitHandler = nil
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        var submissions: [PendingContinuedSubmission] = []
+        plugin.continuedProcessingForTests.testingSubmitHandler = { _, generation, _, launch, fallback in
+            submissions.append(PendingContinuedSubmission(generation: generation, launch: launch, fallback: fallback))
+        }
+        let batchId = "batch-cp-expiry"
+        let (doneOne, stopOne) = (expectation(description: "doneOne"), expectation(description: "stopOne"))
+        let doneTwo = expectation(description: "doneTwo")
+        guard
+            let callOne = makeContinuedBatchCall(
+                callbackId: "exp-1", batchId: batchId, destination: "cp-e-1.bin",
+                expectCancel: false, done: doneOne
+            ),
+            let stopCallOne = makeStopCall(callbackId: "stop-1", batchId: batchId, done: stopOne),
+            let callTwo = makeContinuedBatchCall(
+                callbackId: "exp-2", batchId: batchId, destination: "cp-e-2.bin",
+                expectCancel: false, done: doneTwo
+            )
+        else { return XCTFail("call init failed") }
+
+        plugin.download(callOne)
+        let taskOne = RecordedContinuedTask()
+        submissions[0].launch(taskOne.handle)
+        wait(for: [doneOne], timeout: 2.0)
+        plugin.stop(stopCallOne)
+        wait(for: [stopOne], timeout: 2.0)
+        XCTAssertEqual(taskOne.completions, [false])
+
+        plugin.download(callTwo)
+        let taskTwo = RecordedContinuedTask()
+        submissions[1].launch(taskTwo.handle)
+        wait(for: [doneTwo], timeout: 2.0)
+
+        taskOne.triggerExpiration()
+        XCTAssertEqual(plugin.batchCoordinatorForTests.generation(for: batchId), submissions[1].generation)
+        XCTAssertEqual(taskTwo.completions, [])
+
+        taskTwo.triggerExpiration()
+        XCTAssertNil(plugin.batchCoordinatorForTests.generation(for: batchId))
+        XCTAssertEqual(taskTwo.completions, [false])
     }
 }
 

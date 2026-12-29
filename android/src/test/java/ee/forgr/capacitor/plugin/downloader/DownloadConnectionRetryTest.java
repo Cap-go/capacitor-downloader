@@ -4,7 +4,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
@@ -42,5 +45,54 @@ public class DownloadConnectionRetryTest {
     public void filesystemMessagesAreNotConnectionFailures() {
         assertTrue(DownloadConnectionRetry.isFilesystemIoMessage("Could not create destination directory"));
         assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("Could not move downloaded file into place")));
+    }
+
+    @Test
+    public void detectsEofExceptionWithNullEmptyAndNonEmptyMessagesAsRetryable() {
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new EOFException()));
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new EOFException("")));
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new EOFException("unexpected eof")));
+    }
+
+    @Test
+    public void detectsWrappedEofExceptionAsRetryable() {
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("read failed", new EOFException())));
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("read failed", new EOFException(""))));
+        assertTrue(
+            DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("outer", new IOException("inner", new EOFException())))
+        );
+        assertTrue(
+            DownloadConnectionRetry.isRetryableConnectionFailure(
+                new IOException("read failed", new UncheckedIOException(new EOFException()))
+            )
+        );
+    }
+
+    @Test
+    public void rejectsNonRetryableAndFilesystemErrorsEvenWithEofCause() {
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(null));
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException()));
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("")));
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("No space left on device")));
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(new FileNotFoundException("/tmp/missing")));
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(new EOFException("Could not move downloaded file into place")));
+        assertFalse(
+            DownloadConnectionRetry.isRetryableConnectionFailure(
+                new IOException("Could not move downloaded file into place", new EOFException())
+            )
+        );
+        assertFalse(
+            DownloadConnectionRetry.isRetryableConnectionFailure(
+                new IOException("outer", new IOException("Could not create destination directory", new EOFException()))
+            )
+        );
+    }
+
+    @Test
+    public void handlesCyclicCauseChainsWithoutStackOverflow() {
+        IOException first = new IOException("first");
+        IOException second = new IOException("second", first);
+        first.initCause(second);
+        assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(first));
     }
 }

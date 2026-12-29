@@ -29,6 +29,8 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     private let continuedProcessing = DownloadContinuedProcessingCoordinator()
     private var foregroundSessionDownloadIds = Set<String>()
     private var pendingDownloadStarts = Set<String>()
+    private var pendingPersistenceStarts: [String: URLSessionDownloadTask] = [:]
+    private var pendingPersistencePausedIds = Set<String>()
     private var downloadRetryBudgets: [String: DownloadConnectionRetry.Budget] = [:]
     private var pendingRetryWorkItems: [String: DispatchWorkItem] = [:]
     private var foregroundRetryPausedDownloadIds = Set<String>()
@@ -179,6 +181,10 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { tasksLock.unlock() }
         if tasks[id] === task {
             tasks.removeValue(forKey: id)
+        }
+        if pendingPersistenceStarts[id] === task {
+            pendingPersistenceStarts.removeValue(forKey: id)
+            pendingPersistencePausedIds.remove(id)
         }
         taskGenerations.removeValue(forKey: DownloadTaskGenerationKey.storageKey(session: session, task: task))
         DownloadLengthHeaderStore.shared.clear(for: id)
@@ -430,7 +436,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     private func singleDownloadIds() -> Set<String> {
         tasksLock.lock()
         defer { tasksLock.unlock() }
-        return Set(tasks.keys.filter { batchCoordinator.childParts(for: $0) == nil })
+        return Set(tasks.keys.filter { batchCoordinator.childParts(for: $0) == nil }).union(pendingDownloadStarts)
     }
 
     private func pluginString(_ value: Any?) -> String? {
@@ -564,20 +570,17 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        if batchCoordinator.isBatch(batchId: id) {
-            call.reject("Download already exists")
-            return
-        }
-
-        if getTask(for: id) != nil {
-            call.reject("Download already exists")
-            return
-        }
-
         tasksLock.lock()
-        let reserved = pendingDownloadStarts.insert(id).inserted
+        let alreadyActive = tasks[id] != nil || !pendingDownloadStarts.insert(id).inserted
         tasksLock.unlock()
-        guard reserved else {
+        guard !alreadyActive else {
+            call.reject("Download already exists")
+            return
+        }
+        if batchCoordinator.isBatch(batchId: id) {
+            tasksLock.lock()
+            pendingDownloadStarts.remove(id)
+            tasksLock.unlock()
             call.reject("Download already exists")
             return
         }
@@ -613,32 +616,56 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Download plugin was deallocated before the download could start")
                 return
             }
+            self.foregroundSessionLock.lock()
+            if useForeground {
+                self.foregroundSessionDownloadIds.insert(id)
+            }
+            self.foregroundSessionLock.unlock()
+
+            let activeSession = self.downloadSession(
+                allowsCellularAccess: !wifiOnly,
+                preferForegroundCapable: useForeground
+            )
+            let task = activeSession.downloadTask(with: request)
+            task.taskDescription = id
+            self.setRetryBudget(for: id, retries: retries)
+
+            self.tasksLock.lock()
+            self.pendingDownloadStarts.remove(id)
+            self.tasks[id] = task
+            self.pendingPersistenceStarts[id] = task
+            self.pendingPersistencePausedIds.remove(id)
+            let generationKey = DownloadTaskGenerationKey.storageKey(session: activeSession, task: task)
+            self.taskGenerations[generationKey] = generation
+            DownloadTaskGenerationStore.shared.setGeneration(generation, forTask: task, in: activeSession)
+            self.tasksLock.unlock()
+
             DownloadDestinationStore.shared.flushPersistence { [weak self] in
                 guard let self else {
+                    task.cancel()
                     DownloadDestinationStore.shared.removeDestination(for: id)
                     call.reject("Download plugin was deallocated before the download could start")
                     return
                 }
                 self.tasksLock.lock()
-                self.pendingDownloadStarts.remove(id)
-                self.tasksLock.unlock()
-                self.foregroundSessionLock.lock()
-                if useForeground {
-                    self.foregroundSessionDownloadIds.insert(id)
+                let stillCurrent = self.tasks[id] === task && self.pendingPersistenceStarts[id] === task
+                if stillCurrent {
+                    self.pendingPersistenceStarts.removeValue(forKey: id)
                 }
-                self.foregroundSessionLock.unlock()
+                let startPaused = stillCurrent ? (self.pendingPersistencePausedIds.remove(id) != nil) : false
+                if stillCurrent, !startPaused {
+                    task.resume()
+                }
+                self.tasksLock.unlock()
 
-                let activeSession = self.downloadSession(allowsCellularAccess: !wifiOnly, preferForegroundCapable: useForeground)
-                let task = activeSession.downloadTask(with: request)
-                task.taskDescription = id
-                self.setRetryBudget(for: id, retries: retries)
-                self.setTask(task, for: id)
-                self.setTaskGeneration(generation, for: task, in: activeSession)
-                task.resume()
+                guard stillCurrent else {
+                    call.reject("Download was cancelled")
+                    return
+                }
 
                 call.resolve([
                     "id": id,
-                    "state": "RUNNING",
+                    "state": startPaused ? "PAUSED" : "RUNNING",
                     "progress": 0
                 ])
             }
@@ -894,20 +921,26 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        if isPendingForegroundRetry(id) {
-            tasksLock.lock()
+        tasksLock.lock()
+        if pendingRetryWorkItems[id] != nil {
             foregroundRetryPausedDownloadIds.insert(id)
             tasksLock.unlock()
             call.resolve()
             return
         }
-
-        guard let task = getTask(for: id) else {
+        if pendingPersistenceStarts[id] != nil {
+            pendingPersistencePausedIds.insert(id)
+            tasksLock.unlock()
+            call.resolve()
+            return
+        }
+        guard let task = tasks[id] else {
+            tasksLock.unlock()
             call.reject("Task not found")
             return
         }
-
         task.suspend()
+        tasksLock.unlock()
         call.resolve()
     }
 
@@ -923,20 +956,26 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        if isPendingForegroundRetry(id) {
-            tasksLock.lock()
+        tasksLock.lock()
+        if pendingRetryWorkItems[id] != nil {
             foregroundRetryPausedDownloadIds.remove(id)
             tasksLock.unlock()
             call.resolve()
             return
         }
-
-        guard let task = getTask(for: id) else {
+        if pendingPersistenceStarts[id] != nil {
+            pendingPersistencePausedIds.remove(id)
+            tasksLock.unlock()
+            call.resolve()
+            return
+        }
+        guard let task = tasks[id] else {
+            tasksLock.unlock()
             call.reject("Task not found")
             return
         }
-
         task.resume()
+        tasksLock.unlock()
         call.resolve()
     }
 
@@ -1114,7 +1153,21 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        if let task = getTask(for: id) {
+        tasksLock.lock()
+        let taskSnapshot = tasks[id]
+        let isPendingPersistence = taskSnapshot != nil && pendingPersistenceStarts[id] === taskSnapshot
+        let isPendingPaused = isPendingPersistence && pendingPersistencePausedIds.contains(id)
+        tasksLock.unlock()
+
+        if let task = taskSnapshot {
+            if isPendingPersistence {
+                call.resolve([
+                    "id": id,
+                    "state": isPendingPaused ? "PAUSED" : "RUNNING",
+                    "progress": 0
+                ])
+                return
+            }
             let state: String
             switch task.state {
             case .running:

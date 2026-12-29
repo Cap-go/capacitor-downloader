@@ -286,14 +286,18 @@ final class DownloadDestinationStoreTests: XCTestCase {
         let nestedFlushed = expectation(description: "nested flush completes off persistence queue")
 
         store.flushPersistence {
-            let reloadedAfterFirst = DownloadDestinationStore(defaults: self.defaults)
-            XCTAssertEqual(reloadedAfterFirst.takeDestination(for: "first-task"), "files/first.bin")
+            let persistedAfterFirst = self.defaults.dictionary(
+                forKey: DownloadDestinationStore.userDefaultsKey
+            ) as? [String: String]
+            XCTAssertEqual(persistedAfterFirst?["first-task"], "files/first.bin")
 
             self.store.setDestination("files/second.bin", for: "second-task")
             self.store.flushPersistence {
-                let reloadedAfterSecond = DownloadDestinationStore(defaults: self.defaults)
-                XCTAssertEqual(reloadedAfterSecond.takeDestination(for: "first-task"), "files/first.bin")
-                XCTAssertEqual(reloadedAfterSecond.takeDestination(for: "second-task"), "files/second.bin")
+                let persistedAfterSecond = self.defaults.dictionary(
+                    forKey: DownloadDestinationStore.userDefaultsKey
+                ) as? [String: String]
+                XCTAssertEqual(persistedAfterSecond?["first-task"], "files/first.bin")
+                XCTAssertEqual(persistedAfterSecond?["second-task"], "files/second.bin")
                 nestedFlushed.fulfill()
             }
         }

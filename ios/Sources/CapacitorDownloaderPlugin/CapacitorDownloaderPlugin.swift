@@ -766,8 +766,26 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        let childIds = (0..<parsed.count).map {
+            batchCoordinator.fileTaskId(batchId: batchId, generation: generation, fileIndex: $0)
+        }
+        tasksLock.lock()
+        let hasChildIdCollision = childIds.contains { tasks[$0] != nil || pendingDownloadStarts.contains($0) }
+        if !hasChildIdCollision {
+            pendingDownloadStarts.formUnion(childIds)
+        }
+        tasksLock.unlock()
+        if hasChildIdCollision {
+            _ = batchCoordinator.removeBatch(batchId: batchId, generation: generation, unregisterChildren: true)
+            call.reject("Download already exists. Call stop() with the same id first.")
+            return
+        }
+
         if call.getBool("iosContinuedProcessing") == true {
             guard parseBatchContinuedProcessingRequest(call) != nil else {
+                tasksLock.lock()
+                pendingDownloadStarts.subtract(childIds)
+                tasksLock.unlock()
                 _ = batchCoordinator.removeBatch(batchId: batchId, generation: generation, unregisterChildren: true)
                 call.reject("title is required when iosContinuedProcessing is true")
                 return
@@ -795,6 +813,9 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.setContinuedProcessingGeneration(downloadId: batchId, generation: generation)
             }
             guard self.batchCoordinator.batchStartupSnapshot(batchId: batchId, generation: generation).allowed else {
+                self.tasksLock.lock()
+                self.pendingDownloadStarts.subtract(childIds)
+                self.tasksLock.unlock()
                 self.markContinuedProcessingFinished(downloadId: batchId, success: false)
                 call.reject("Download was cancelled")
                 return
@@ -845,6 +866,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                     children: childRegistrations
                 )
                 if startup.allowed {
+                    self.pendingDownloadStarts.subtract(childIds)
                     for staged in stagedTasks {
                         self.tasks[staged.taskId] = staged.task
                     }
@@ -856,6 +878,9 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
 
                 guard startup.allowed else {
                     self.discardStagedBatchTasks(stagedTasks, session: batchSession)
+                    self.tasksLock.lock()
+                    self.pendingDownloadStarts.subtract(childIds)
+                    self.tasksLock.unlock()
                     self.markBatchContinuedProcessingFinished(batchId: batchId, generation: generation, success: false)
                     call.reject("Download was cancelled")
                     return

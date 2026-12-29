@@ -279,6 +279,11 @@ final class DownloadDestinationStoreTests: XCTestCase {
         let reloaded = DownloadDestinationStore(defaults: defaults)
         XCTAssertNil(reloaded.takeDestination(for: "bg-task"))
         XCTAssertEqual(reloaded.takeDestination(for: "main-task"), "files/main.bin")
+        let reloadedFlushed = expectation(description: "reloaded store persistence flushed")
+        reloaded.flushPersistence {
+            reloadedFlushed.fulfill()
+        }
+        wait(for: [reloadedFlushed], timeout: 2.0)
     }
 
     func testFlushPersistenceRunsCompletionOffPersistenceQueue() {
@@ -320,6 +325,8 @@ final class DownloadSingleStartupTests: XCTestCase {
         let plugin = CapacitorDownloaderPlugin()
         plugin.load()
         let downloadId = "single-immediate-stop"
+        let releasePersistence = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
+        defer { releasePersistence() }
         let downloadSettled = expectation(description: "download settled")
         let stopResolved = expectation(description: "stop resolved")
 
@@ -331,9 +338,7 @@ final class DownloadSingleStartupTests: XCTestCase {
                 "url": "https://example.invalid/file.bin",
                 "destination": "single-immediate-stop.bin"
             ],
-            success: { _, _ in
-                downloadSettled.fulfill()
-            },
+            success: { _, _ in XCTFail("download should be cancelled before persistence flush completes") },
             error: { error in
                 XCTAssertEqual(error?.message, "Download was cancelled")
                 downloadSettled.fulfill()
@@ -342,12 +347,8 @@ final class DownloadSingleStartupTests: XCTestCase {
             callbackId: "single-stop-call",
             methodName: "stop",
             options: ["id": downloadId],
-            success: { _, _ in
-                stopResolved.fulfill()
-            },
-            error: { error in
-                XCTFail("stop should find task immediately: \(error?.message ?? "unknown")")
-            }
+            success: { _, _ in stopResolved.fulfill() },
+            error: { XCTFail("stop should find task immediately: \($0?.message ?? "unknown")") }
         ) else {
             XCTFail("failed to create CAPPluginCall")
             return
@@ -355,8 +356,9 @@ final class DownloadSingleStartupTests: XCTestCase {
 
         plugin.download(downloadCall)
         plugin.stop(stopCall)
-
-        wait(for: [stopResolved, downloadSettled], timeout: 5.0)
+        wait(for: [stopResolved], timeout: 2.0)
+        releasePersistence()
+        wait(for: [downloadSettled], timeout: 2.0)
         XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
     }
 
@@ -364,6 +366,8 @@ final class DownloadSingleStartupTests: XCTestCase {
         let plugin = CapacitorDownloaderPlugin()
         plugin.load()
         let downloadId = "single-immediate-pause"
+        let releasePersistence = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
+        defer { releasePersistence() }
         let downloadResolved = expectation(description: "download resolved")
         let pauseResolved = expectation(description: "pause resolved")
         let stopResolved = expectation(description: "stop resolved")
@@ -400,10 +404,11 @@ final class DownloadSingleStartupTests: XCTestCase {
 
         plugin.download(downloadCall)
         plugin.pause(pauseCall)
-
-        wait(for: [pauseResolved, downloadResolved], timeout: 5.0)
+        wait(for: [pauseResolved], timeout: 2.0)
+        releasePersistence()
+        wait(for: [downloadResolved], timeout: 2.0)
         plugin.stop(stopCall)
-        wait(for: [stopResolved], timeout: 5.0)
+        wait(for: [stopResolved], timeout: 2.0)
         XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
     }
 }

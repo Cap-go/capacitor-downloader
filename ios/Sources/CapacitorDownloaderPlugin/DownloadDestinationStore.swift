@@ -54,6 +54,27 @@ final class DownloadDestinationStore {
         }
     }
 
+    internal func testing_holdPersistenceQueue() -> () -> Void {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let releaseLock = NSLock()
+        var released = false
+        persistenceQueue.async {
+            entered.signal()
+            release.wait()
+        }
+        entered.wait()
+        return {
+            releaseLock.lock()
+            let shouldSignal = !released
+            released = true
+            releaseLock.unlock()
+            if shouldSignal {
+                release.signal()
+            }
+        }
+    }
+
     private func schedulePersist() {
         // Persist latest generation outside `lock` so a synchronous UserDefaults.didChangeNotification
         // observer queued on `.main` cannot deadlock with a main-thread store call, and stale snapshots

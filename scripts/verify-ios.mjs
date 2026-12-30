@@ -119,6 +119,10 @@ const xcodebuildArgs = [
   `platform=iOS Simulator,id=${simulator.udid}`,
   "-parallel-testing-enabled",
   "NO",
+  // Any recorded issue, even a runtime warning on a passing run, makes xcodebuild run
+  // `simctl diagnose` after the tests. That takes minutes on CI and its output is discarded.
+  "-collect-test-diagnostics",
+  "never",
   "CODE_SIGNING_ALLOWED=NO",
 ];
 

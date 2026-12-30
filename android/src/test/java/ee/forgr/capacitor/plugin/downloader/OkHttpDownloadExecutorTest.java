@@ -18,9 +18,14 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import com.getcapacitor.JSObject;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -37,10 +42,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
+import okhttp3.Call;
+import okhttp3.EventListener;
 import okhttp3.HttpUrl;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -492,6 +502,475 @@ public class OkHttpDownloadExecutorTest {
         assertTrue(success.get());
         assertEquals(2, server.getRequestCount());
         assertEquals(payload.length, destination.length());
+    }
+
+    @Test(timeout = 20_000)
+    public void retriesAfterMidStreamEofExceptionWithNullMessage() throws Exception {
+        assertMidStreamEofRetriesAndSucceeds("eof-null", new EOFException());
+    }
+
+    @Test(timeout = 20_000)
+    public void retriesAfterMidStreamEofExceptionWithEmptyMessage() throws Exception {
+        assertMidStreamEofRetriesAndSucceeds("eof-empty", new EOFException(""));
+    }
+
+    @Test(timeout = 20_000)
+    public void retriesAfterMidStreamWrappedEofException() throws Exception {
+        assertMidStreamEofRetriesAndSucceeds("eof-wrapped", new IOException("stream aborted", new EOFException()));
+    }
+
+    @Test(timeout = 10_000)
+    public void failsWithoutRetryingMidStreamEofExceptionWhenRetriesZero() throws Exception {
+        assertFailsWithoutRetryingEof("eof-no-retry-null", new EOFException());
+        assertFailsWithoutRetryingEof("eof-no-retry-empty", new EOFException(""));
+    }
+
+    @Test(timeout = 10_000)
+    public void doesNotRetryNonRetryableMidStreamIoException() throws Exception {
+        byte[] payload = makeTestPayload(40_000);
+        byte[] preexisting = "keep-existing".getBytes(StandardCharsets.UTF_8);
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        String taskId = "non-retryable-io";
+        OkHttpDownloadExecutor customExecutor = executorFailingFirstAttempt(20_000, new IOException("simulated non-retryable failure"));
+        File destination = new File(tempDir, taskId + ".bin");
+        java.nio.file.Files.write(destination.toPath(), preexisting);
+
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(true);
+        AtomicBoolean cancelled = new AtomicBoolean(true);
+        AtomicReference<String> error = new AtomicReference<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = customExecutor.beginTransfer(taskId);
+        assertNotNull(reservation);
+        customExecutor.start(
+            reservation,
+            server.url("/" + taskId).toString(),
+            destination,
+            new JSObject(),
+            "cellular",
+            1,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelledFlag, errorMessage) -> {
+                success.set(ok);
+                cancelled.set(cancelledFlag);
+                error.set(errorMessage);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        assertFalse(success.get());
+        assertFalse(cancelled.get());
+        assertEquals("simulated non-retryable failure", error.get());
+        assertEquals(1, server.getRequestCount());
+        assertArrayEquals(preexisting, java.nio.file.Files.readAllBytes(destination.toPath()));
+        assertNoTempFilesRemain(destination);
+    }
+
+    @Test(timeout = 25_000)
+    public void retriesRealHttp2MidDataFrameCloseWithNullMessageEofException() throws Exception {
+        byte[] payload = makeTestPayload(32_768);
+        byte[] preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+        AtomicInteger connectionsAccepted = new AtomicInteger(0);
+        AtomicReference<Throwable> serverFailure = new AtomicReference<>();
+        AtomicReference<IOException> firstClientFailure = new AtomicReference<>();
+
+        try (ServerSocket http2Server = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))) {
+            http2Server.setSoTimeout(15_000);
+            int port = http2Server.getLocalPort();
+            CountDownLatch finished = new CountDownLatch(1);
+
+            Thread serverThread = new Thread(() -> {
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    try (Socket socket = http2Server.accept()) {
+                        connectionsAccepted.incrementAndGet();
+                        socket.setSoTimeout(5_000);
+                        InputStream in = socket.getInputStream();
+                        OutputStream out = socket.getOutputStream();
+
+                        byte[] clientPreface = new byte[preface.length];
+                        readFully(in, clientPreface);
+                        if (!Arrays.equals(preface, clientPreface)) {
+                            throw new IOException("Unexpected HTTP/2 client preface");
+                        }
+
+                        // Send empty server SETTINGS frame on stream 0.
+                        writeHttp2Frame(out, 0x04, 0x00, 0, new byte[0]);
+                        out.flush();
+
+                        // Handle client frames until the client's request HEADERS completes.
+                        int requestStreamId = -1;
+                        while (requestStreamId < 0) {
+                            byte[] header = new byte[9];
+                            readFully(in, header);
+                            int len = ((header[0] & 0xFF) << 16) | ((header[1] & 0xFF) << 8) | (header[2] & 0xFF);
+                            int type = header[3] & 0xFF;
+                            int flags = header[4] & 0xFF;
+                            int streamId =
+                                ((header[5] & 0x7F) << 24) | ((header[6] & 0xFF) << 16) | ((header[7] & 0xFF) << 8) | (header[8] & 0xFF);
+                            byte[] framePayload = new byte[len];
+                            readFully(in, framePayload);
+                            if (type == 0x04 && (flags & 0x01) == 0) {
+                                writeHttp2Frame(out, 0x04, 0x01, 0, new byte[0]);
+                                out.flush();
+                            } else if (type == 0x01 && streamId > 0) {
+                                boolean endHeaders = (flags & 0x04) != 0;
+                                while (!endHeaders) {
+                                    byte[] contHeader = new byte[9];
+                                    readFully(in, contHeader);
+                                    int contLen = ((contHeader[0] & 0xFF) << 16) | ((contHeader[1] & 0xFF) << 8) | (contHeader[2] & 0xFF);
+                                    int contFlags = contHeader[4] & 0xFF;
+                                    byte[] contPayload = new byte[contLen];
+                                    readFully(in, contPayload);
+                                    endHeaders = (contFlags & 0x04) != 0;
+                                }
+                                requestStreamId = streamId;
+                            }
+                        }
+
+                        // HPACK static index 8: ":status: 200"
+                        writeHttp2Frame(out, 0x01, 0x04, requestStreamId, new byte[] { (byte) 0x88 });
+
+                        if (attempt == 0) {
+                            // Declare a 16,384-byte DATA frame but close after 4,096 bytes.
+                            out.write(new byte[] {
+                                0x00,
+                                0x40,
+                                0x00,
+                                0x00,
+                                0x00,
+                                (byte) ((requestStreamId >> 24) & 0x7F),
+                                (byte) ((requestStreamId >> 16) & 0xFF),
+                                (byte) ((requestStreamId >> 8) & 0xFF),
+                                (byte) (requestStreamId & 0xFF)
+                            });
+                            out.write(payload, 0, 4_096);
+                            out.flush();
+                            // Send a clean TCP FIN instead of RST when unread client frames remain.
+                            socket.shutdownOutput();
+                            socket.setSoTimeout(1_000);
+                            try {
+                                while (in.read() != -1) {
+                                    // Drain remaining client frames until client closes.
+                                }
+                            } catch (IOException ignored) {
+                                // Proceed after sending FIN.
+                            }
+                        } else {
+                            writeHttp2Frame(out, 0x00, 0x00, requestStreamId, Arrays.copyOfRange(payload, 0, 16_384));
+                            writeHttp2Frame(out, 0x00, 0x01, requestStreamId, Arrays.copyOfRange(payload, 16_384, 32_768));
+                            out.flush();
+                            // Keep connection open briefly until the client finishes reading.
+                            long deadline = System.currentTimeMillis() + 5_000L;
+                            while (finished.getCount() > 0 && System.currentTimeMillis() < deadline) {
+                                try {
+                                    if (in.read() == -1) {
+                                        break;
+                                    }
+                                } catch (IOException ignored) {
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        serverFailure.compareAndSet(null, t);
+                        break;
+                    }
+                }
+            }, "h2-mid-frame-eof-server");
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            OkHttpClient h2Client = new OkHttpClient.Builder()
+                .followRedirects(true)
+                .followSslRedirects(false)
+                .protocols(Collections.singletonList(Protocol.H2_PRIOR_KNOWLEDGE))
+                .eventListener(
+                    new EventListener() {
+                        @Override
+                        public void responseFailed(Call call, IOException ioe) {
+                            firstClientFailure.compareAndSet(null, ioe);
+                        }
+
+                        @Override
+                        public void callFailed(Call call, IOException ioe) {
+                            firstClientFailure.compareAndSet(null, ioe);
+                        }
+                    }
+                )
+                .build();
+
+            Context context = Mockito.mock(Context.class);
+            when(context.getApplicationContext()).thenReturn(context);
+            OkHttpDownloadExecutor h2Executor = new OkHttpDownloadExecutor(context, h2Client);
+
+            File destination = new File(tempDir, "h2-mid-frame-eof.bin");
+            AtomicBoolean success = new AtomicBoolean(false);
+            AtomicBoolean cancelled = new AtomicBoolean(true);
+            AtomicReference<String> error = new AtomicReference<>();
+
+            try {
+                OkHttpDownloadExecutor.ActiveDownload reservation = h2Executor.beginTransfer("h2-mid-frame-eof");
+                assertNotNull(reservation);
+                h2Executor.start(
+                    reservation,
+                    "http://127.0.0.1:" + port + "/file.bin",
+                    destination,
+                    new JSObject(),
+                    "cellular",
+                    1,
+                    null,
+                    (id, progress) -> {},
+                    (id, ok, cancelledFlag, errorMessage) -> {
+                        success.set(ok);
+                        cancelled.set(cancelledFlag);
+                        error.set(errorMessage);
+                        finished.countDown();
+                    }
+                );
+
+                assertTrue(finished.await(15, TimeUnit.SECONDS));
+            } finally {
+                h2Client.connectionPool().evictAll();
+                http2Server.close();
+                serverThread.interrupt();
+                serverThread.join(5_000);
+            }
+
+            assertNull("HTTP/2 server error: " + serverFailure.get(), serverFailure.get());
+            assertTrue(
+                "Expected first attempt to fail with EOFException, got: " + firstClientFailure.get(),
+                firstClientFailure.get() instanceof EOFException
+            );
+            assertNull(firstClientFailure.get().getMessage());
+            assertTrue("Expected download to succeed after retry, error=" + error.get(), success.get());
+            assertFalse(cancelled.get());
+            assertNull(error.get());
+            assertEquals(2, connectionsAccepted.get());
+            assertArrayEquals(payload, java.nio.file.Files.readAllBytes(destination.toPath()));
+            assertNoTempFilesRemain(destination);
+        }
+    }
+
+    private void assertMidStreamEofRetriesAndSucceeds(String taskId, IOException failure) throws Exception {
+        byte[] payload = makeTestPayload(40_000);
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        OkHttpDownloadExecutor customExecutor = executorFailingFirstAttempt(20_000, failure);
+        File destination = new File(tempDir, taskId + ".bin");
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(false);
+        AtomicBoolean cancelled = new AtomicBoolean(true);
+        AtomicReference<String> error = new AtomicReference<>();
+        List<Float> progressSamples = Collections.synchronizedList(new ArrayList<>());
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = customExecutor.beginTransfer(taskId);
+        assertNotNull(reservation);
+        customExecutor.start(
+            reservation,
+            server.url("/" + taskId).toString(),
+            destination,
+            new JSObject(),
+            "cellular",
+            1,
+            null,
+            (id, progress) -> progressSamples.add(progress),
+            (id, ok, cancelledFlag, errorMessage) -> {
+                success.set(ok);
+                cancelled.set(cancelledFlag);
+                error.set(errorMessage);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(15, TimeUnit.SECONDS));
+        assertTrue(success.get());
+        assertFalse(cancelled.get());
+        assertNull(error.get());
+        assertEquals(2, server.getRequestCount());
+        assertArrayEquals(payload, java.nio.file.Files.readAllBytes(destination.toPath()));
+
+        int firstPositive = -1;
+        int resetIndex = -1;
+        for (int i = 0; i < progressSamples.size(); i++) {
+            float sample = progressSamples.get(i);
+            if (firstPositive == -1 && sample > 0f) {
+                firstPositive = i;
+            } else if (firstPositive != -1 && resetIndex == -1 && sample == 0f) {
+                resetIndex = i;
+            }
+        }
+        assertTrue("expected positive progress before retry, samples=" + progressSamples, firstPositive >= 0);
+        assertTrue("expected progress reset to 0 on retry, samples=" + progressSamples, resetIndex > firstPositive);
+        assertEquals(Float.valueOf(1f), progressSamples.get(progressSamples.size() - 1));
+        assertNoTempFilesRemain(destination);
+    }
+
+    private void assertFailsWithoutRetryingEof(String taskId, IOException failure) throws Exception {
+        byte[] payload = makeTestPayload(40_000);
+        byte[] preexisting = "preserve-me".getBytes(StandardCharsets.UTF_8);
+        int requestsBefore = server.getRequestCount();
+        server.enqueue(
+            new MockResponse().setBody(new okio.Buffer().write(payload)).addHeader("Content-Length", String.valueOf(payload.length))
+        );
+
+        OkHttpDownloadExecutor customExecutor = executorFailingFirstAttempt(20_000, failure);
+        File destination = new File(tempDir, taskId + ".bin");
+        java.nio.file.Files.write(destination.toPath(), preexisting);
+
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean(true);
+        AtomicBoolean cancelled = new AtomicBoolean(true);
+        AtomicReference<String> error = new AtomicReference<>();
+
+        OkHttpDownloadExecutor.ActiveDownload reservation = customExecutor.beginTransfer(taskId);
+        assertNotNull(reservation);
+        customExecutor.start(
+            reservation,
+            server.url("/" + taskId).toString(),
+            destination,
+            new JSObject(),
+            "cellular",
+            0,
+            null,
+            (id, progress) -> {},
+            (id, ok, cancelledFlag, errorMessage) -> {
+                success.set(ok);
+                cancelled.set(cancelledFlag);
+                error.set(errorMessage);
+                finished.countDown();
+            }
+        );
+
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        assertFalse(success.get());
+        assertFalse(cancelled.get());
+        assertEquals("Download failed", error.get());
+        assertEquals(requestsBefore + 1, server.getRequestCount());
+        assertArrayEquals(preexisting, java.nio.file.Files.readAllBytes(destination.toPath()));
+        assertNoTempFilesRemain(destination);
+    }
+
+    private OkHttpDownloadExecutor executorFailingFirstAttempt(long failAfterBytes, IOException failure) {
+        AtomicInteger attempt = new AtomicInteger(0);
+        OkHttpClient client = new OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(false)
+            .addNetworkInterceptor((chain) -> {
+                Response response = chain.proceed(chain.request());
+                if (attempt.incrementAndGet() == 1 && response.body() != null) {
+                    return response
+                        .newBuilder()
+                        .body(failingResponseBody(response.body(), failAfterBytes, failure))
+                        .build();
+                }
+                return response;
+            })
+            .build();
+        Context context = Mockito.mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        return new OkHttpDownloadExecutor(context, client);
+    }
+
+    private static ResponseBody failingResponseBody(ResponseBody delegate, long failAfterBytes, IOException failure) {
+        okio.BufferedSource source = okio.Okio.buffer(
+            new okio.ForwardingSource(delegate.source()) {
+                private long bytesReadTotal;
+
+                @Override
+                public long read(okio.Buffer sink, long byteCount) throws IOException {
+                    if (bytesReadTotal >= failAfterBytes) {
+                        throw failure;
+                    }
+                    long remaining = failAfterBytes - bytesReadTotal;
+                    long read = super.read(sink, Math.min(byteCount, remaining));
+                    if (read == -1L) {
+                        return -1L;
+                    }
+                    bytesReadTotal += read;
+                    return read;
+                }
+            }
+        );
+        MediaType contentType = delegate.contentType();
+        long contentLength = delegate.contentLength();
+        return new ResponseBody() {
+            @Override
+            public MediaType contentType() {
+                return contentType;
+            }
+
+            @Override
+            public long contentLength() {
+                return contentLength;
+            }
+
+            @Override
+            public okio.BufferedSource source() {
+                return source;
+            }
+        };
+    }
+
+    private static byte[] makeTestPayload(int length) {
+        byte[] payload = new byte[length];
+        for (int i = 0; i < length; i++) {
+            payload[i] = (byte) ((i * 31 + 17) & 0xFF);
+        }
+        return payload;
+    }
+
+    private static void assertNoTempFilesRemain(File destination) {
+        File parent = destination.getParentFile();
+        String baseName = destination.getName();
+        String prefix = baseName.length() >= 3 ? baseName : "dl" + baseName;
+        if (prefix.length() < 3) {
+            prefix = "cap";
+        }
+        String tempPrefix = prefix + "-";
+        File[] leftovers = parent.listFiles((dir, name) -> name.startsWith(tempPrefix) && name.endsWith(".capgo-download"));
+        assertTrue(
+            "expected no temp files for " + baseName + ", found=" + Arrays.toString(leftovers),
+            leftovers == null || leftovers.length == 0
+        );
+    }
+
+    private static void readFully(InputStream in, byte[] target) throws IOException {
+        int offset = 0;
+        while (offset < target.length) {
+            int read = in.read(target, offset, target.length - offset);
+            if (read == -1) {
+                throw new EOFException();
+            }
+            offset += read;
+        }
+    }
+
+    private static void writeHttp2Frame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws IOException {
+        int len = payload.length;
+        out.write(new byte[] {
+            (byte) ((len >> 16) & 0xFF),
+            (byte) ((len >> 8) & 0xFF),
+            (byte) (len & 0xFF),
+            (byte) (type & 0xFF),
+            (byte) (flags & 0xFF),
+            (byte) ((streamId >> 24) & 0x7F),
+            (byte) ((streamId >> 16) & 0xFF),
+            (byte) ((streamId >> 8) & 0xFF),
+            (byte) (streamId & 0xFF)
+        });
+        if (len > 0) {
+            out.write(payload);
+        }
     }
 
     @Test(timeout = 5_000)

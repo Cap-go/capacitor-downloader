@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
@@ -87,14 +88,26 @@ public class OkHttpDownloadExecutor {
     private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
-        this(context, System::nanoTime);
+        this(context, defaultHttpClient(), System::nanoTime);
     }
 
     OkHttpDownloadExecutor(Context context, LongSupplier monotonicTimeNs) {
+        this(context, defaultHttpClient(), monotonicTimeNs);
+    }
+
+    OkHttpDownloadExecutor(Context context, OkHttpClient defaultClient) {
+        this(context, defaultClient, System::nanoTime);
+    }
+
+    OkHttpDownloadExecutor(Context context, OkHttpClient defaultClient, LongSupplier monotonicTimeNs) {
         this.context = context.getApplicationContext();
         this.connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-        this.defaultClient = new OkHttpClient.Builder().followRedirects(true).followSslRedirects(false).build();
+        this.defaultClient = Objects.requireNonNull(defaultClient, "defaultClient");
         this.monotonicTimeNs = monotonicTimeNs != null ? monotonicTimeNs : System::nanoTime;
+    }
+
+    private static OkHttpClient defaultHttpClient() {
+        return new OkHttpClient.Builder().followRedirects(true).followSslRedirects(false).build();
     }
 
     public ActiveDownload getActive(String id) {
@@ -177,7 +190,8 @@ public class OkHttpDownloadExecutor {
                 ensureDestinationParentDirectory(destinationFile);
             } catch (IOException setupError) {
                 active.state = State.ERROR;
-                active.errorMessage = setupError.getMessage() != null ? setupError.getMessage() : "Download failed";
+                active.errorMessage =
+                    setupError.getMessage() != null && !setupError.getMessage().isEmpty() ? setupError.getMessage() : "Download failed";
                 completionListener.onFinished(id, false, false, active.errorMessage);
                 return;
             }
@@ -337,7 +351,7 @@ public class OkHttpDownloadExecutor {
                     String message = e.getMessage();
                     if (DownloadConnectionRetry.isFilesystemIoMessage(message)) {
                         active.state = State.ERROR;
-                        active.errorMessage = message != null ? message : "Download failed";
+                        active.errorMessage = message != null && !message.isEmpty() ? message : "Download failed";
                         completionListener.onFinished(id, false, false, active.errorMessage);
                         return;
                     }
@@ -371,7 +385,7 @@ public class OkHttpDownloadExecutor {
                         continue attemptLoop;
                     }
                     active.state = State.ERROR;
-                    active.errorMessage = message != null ? message : "Download failed";
+                    active.errorMessage = message != null && !message.isEmpty() ? message : "Download failed";
                     completionListener.onFinished(id, false, false, active.errorMessage);
                     return;
                 } catch (RuntimeException e) {

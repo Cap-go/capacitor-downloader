@@ -5,7 +5,13 @@ appId: app.capgo.downloader
 - extendedWaitUntil:
     visible: Transfer in progress
     timeout: 15000
+- runScript: ../arm-interruption.js
 - stopApp
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - runScript: ../check-interruption.js
 - runFlow: ../launch.yaml
 - tapOn: recover
 - extendedWaitUntil:

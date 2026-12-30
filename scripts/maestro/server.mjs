@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 
 const chunk = Buffer.alloc(65536, 65);
 let background;
+let interruption;
 const batches = new Map();
 const disconnected = new Set();
 
@@ -14,17 +15,22 @@ export const server = createServer((req, res) => {
   if (route === '/ok') return res.end(chunk);
   if (route === '/404' || route === '/503') return res.writeHead(Number(route.slice(1))).end('error');
 
-  // Neither child can finish unless both requests overlap.
+  // Hold both children in RUNNING until the app has checked their native status.
   if (route === '/a' || route === '/b') {
     const pair = batches.get(id) ?? {};
     pair[route] = res;
     batches.set(id, pair);
-    if (pair['/a'] && pair['/b']) {
-      batches.delete(id);
-      pair['/a'].end(chunk);
-      pair['/b'].end(Buffer.alloc(2 * chunk.length, 66));
-    }
+    res.writeHead(200, { 'Content-Length': route === '/a' ? chunk.length : 2 * chunk.length });
+    res.write(chunk.subarray(0, 32768));
     return;
+  }
+  if (route === '/release') {
+    const pair = batches.get(id);
+    if (!pair?.['/a'] || !pair['/b'] || pair['/a'].destroyed || pair['/b'].destroyed) return res.writeHead(409).end();
+    batches.delete(id);
+    pair['/a'].end(chunk.subarray(32768));
+    pair['/b'].end(Buffer.alloc(2 * chunk.length - 32768, 66));
+    return res.end('released');
   }
 
   if (route === '/background') {
@@ -55,10 +61,31 @@ export const server = createServer((req, res) => {
     }, 500);
     return;
   }
-  if (route === '/slow') {
+  if (route === '/interrupted') {
+    if (!interruption?.armed) return res.writeHead(409).end();
+    const timeout = setTimeout(() => res.writeHead(408).end(), 5000);
+    interruption.closed.then((partial) => {
+      clearTimeout(timeout);
+      if (!res.writableEnded) res.writeHead(partial ? 200 : 409).end();
+    });
+    return;
+  }
+  if (route === '/arm') {
+    if (!interruption || interruption.response.destroyed || interruption.response.writableEnded)
+      return res.writeHead(409).end();
+    interruption.armed = true;
+    return res.end('armed');
+  }
+  if (route === '/slow' || route === '/interrupt') {
     // 32 MiB at 640 KiB/s. A real partial response is visible before cancellation.
     res.writeHead(200, { 'Content-Length': 512 * chunk.length });
     let sent = 0;
+    if (route === '/interrupt') {
+      const closed = new Promise((resolve) => {
+        res.on('close', () => resolve(sent > 0 && sent < 512 && !res.writableEnded));
+      });
+      interruption = { response: res, closed, armed: false };
+    }
     const timer = setInterval(() => {
       if (++sent === 512) res.end(chunk);
       else res.write(chunk);

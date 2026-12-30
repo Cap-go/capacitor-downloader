@@ -1,10 +1,11 @@
-import { Capacitor } from '@capacitor/core';
-import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { CapacitorDownloader as plugin } from '@capgo/capacitor-downloader';
 
 const ios = Capacitor.getPlatform() === 'ios';
 const server = 'http://127.0.0.1:18765';
 const directory = ios ? Directory.Documents : Directory.Data;
+const marker = { directory: Directory.Data, path: 'maestro-interrupted.txt' };
 const panel = document.querySelector('main');
 const status = document.createElement('strong');
 panel.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;padding:12px;gap:12px';
@@ -41,6 +42,8 @@ const options = { androidHttpEngine: 'okhttp', notification: 'hidden', retries: 
 
 async function observe(id) {
   const events = [];
+  const terminal = new Set();
+  const active = new Set();
   let started;
   let finish;
   const inFlight = new Promise((resolve) => {
@@ -58,17 +61,22 @@ async function observe(id) {
     plugin.addListener('downloadCompleted', record(true)),
     plugin.addListener('downloadFailed', record(false)),
     plugin.addListener('downloadProgress', (event) => {
-      if (event.id === id && event.progress > 0 && event.progress < 1) started();
+      if (event.id !== id) return;
+      if (event.fileIndex != null) {
+        if (event.fileProgress === 1) terminal.add(event.fileIndex);
+        if (event.fileProgress > 0 && event.fileProgress < 1) active.add(event.fileIndex);
+        if (active.size === 2) started();
+      } else if (event.progress > 0 && event.progress < 1) started();
     }),
   ]);
-  return { events, finished, inFlight };
+  return { events, finished, inFlight, terminal };
 }
 
 async function run(scenario) {
   const id = 'e2e-' + Date.now();
   await Filesystem.mkdir({ ...folder(id), recursive: true });
   const start = (params) => plugin.download({ ...options, id, ...params });
-  const { events, finished, inFlight } = await observe(id);
+  const { events, finished, inFlight, terminal } = await observe(id);
 
   if (scenario === 'invalid batch') {
     const files = [spec(id, 'a', 'one'), spec(id, 'b', 'two')];
@@ -91,21 +99,36 @@ async function run(scenario) {
     );
   } else if (scenario === 'parallel batch') {
     const files = [spec(id, 'a', 'one'), spec(id, 'b', 'two')];
-    const task = await start({ files });
+    const task = await start({
+      files,
+      iosContinuedProcessing: true,
+      title: 'Maestro batch',
+      description: 'Multi-file continued processing',
+    });
+    check(Number.isInteger(task.batchGeneration), 'Missing batch generation');
+    check(task.childTaskIds?.length === 2 && new Set(task.childTaskIds).size === 2, 'Missing or duplicate child ids');
+    await inFlight;
+    // Android removes the child records as soon as the last transfer completes.
+    for (const child of task.childTaskIds) {
+      const state = await plugin.checkStatus({ id: child });
+      check(state.state === 'RUNNING' || state.status === 2, 'Child not running: ' + JSON.stringify(state));
+    }
+    const release = await CapacitorHttp.get({ url: server + '/release?' + id });
+    check(release.status === 200, 'Could not release active batch');
     const result = await finished;
     check(result.completed, result.error);
-    check(task.childTaskIds?.length === 2, 'Missing child ids');
     for (const [index, child] of task.childTaskIds.entries()) {
-      const state = await plugin.checkStatus({ id: child });
-      check(state.state === 'DONE' || state.status === 8, 'Child incomplete');
+      check(terminal.has(index), 'Missing terminal progress for child ' + index);
+      if (ios) check((await plugin.checkStatus({ id: child })).state === 'DONE', 'Child incomplete');
       await verifySize(id, index === 0 ? 'one' : 'two', (index + 1) * 65536);
     }
   } else if (scenario === 'cancel' || scenario === 'interrupt') {
-    await start(spec(id, 'slow'));
+    await start(spec(id, scenario === 'interrupt' ? 'interrupt' : 'slow'));
     await inFlight;
     check(!events.length, 'Transfer already ended');
     if (scenario === 'interrupt') {
-      localStorage.setItem('interrupted', id);
+      await Filesystem.writeFile({ ...marker, data: id, encoding: Encoding.UTF8 });
+      check(!events.length, 'Transfer ended while writing marker');
       status.textContent = 'Transfer in progress';
       await finished;
       throw new Error('Transfer ended before kill');
@@ -176,7 +199,7 @@ async function run(scenario) {
 }
 
 async function checkInterruptedTransfer() {
-  const old = localStorage.getItem('interrupted');
+  const { data: old } = await Filesystem.readFile({ ...marker, encoding: Encoding.UTF8 });
   check(/^e2e-[0-9]+$/.test(old), 'No interrupted transfer');
   const { files } = await Filesystem.readdir(folder(old));
   check(
@@ -189,7 +212,7 @@ async function checkInterruptedTransfer() {
   }
   await missingTask(old);
   await Filesystem.rmdir({ ...folder(old), recursive: true });
-  localStorage.removeItem('interrupted');
+  await Filesystem.deleteFile(marker);
 }
 
 async function verifySize(id, name, size) {

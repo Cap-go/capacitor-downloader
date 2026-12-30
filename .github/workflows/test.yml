@@ -59,16 +59,8 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '21'
-      # The shared Java check has no version tags. Keep the Gradle checks pinned.
-      - uses: actions/checkout@v7
-        with:
-          repository: Cap-go/.github
-          ref: 7f74bfca59f135571ecc5f4cf88cf7503d0d8e70
-          path: .github/shared
-          sparse-checkout: actions/check-java-21
-          persist-credentials: false
       - name: Check Java 21
-        uses: ./.github/shared/actions/check-java-21
+        uses: Cap-go/.github/actions/check-java-21@main
       - name: Build
         id: build_code
         run: bun run verify:android

@@ -4,6 +4,8 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.os.SystemClock;
 import com.getcapacitor.JSObject;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -11,9 +13,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -23,7 +29,12 @@ import okhttp3.ResponseBody;
 public class OkHttpDownloadExecutor {
 
     public static final long TRACKED_DOWNLOAD_ID = -2L;
+    static final long PROGRESS_REPORT_INTERVAL_MS = 250L;
+    private static final long PROGRESS_REPORT_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(PROGRESS_REPORT_INTERVAL_MS);
     private static final int MAX_CONCURRENT_TRANSFERS = 4;
+    private static final long WIFI_DISCOVERY_WAIT_MS = 1_500L;
+    private static final long WIFI_DISCOVERY_POLL_MS = 50L;
+    private static final long WIFI_CALLBACK_REGISTER_BACKOFF_MS = 5_000L;
 
     public enum State {
         PENDING,
@@ -56,14 +67,59 @@ public class OkHttpDownloadExecutor {
     private final Map<String, ActiveDownload> activeDownloads = new ConcurrentHashMap<>();
     private final Semaphore transferSlots = new Semaphore(MAX_CONCURRENT_TRANSFERS, true);
     private final Context context;
+    private final ConnectivityManager connectivityManager;
+    private final LongSupplier monotonicTimeNs;
+    private final Set<Network> trackedWifiNetworks = ConcurrentHashMap.newKeySet();
+    private final ConnectivityManager.NetworkCallback wifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network network) {
+            trackedWifiNetworks.add(network);
+        }
+
+        @Override
+        public void onLost(Network network) {
+            trackedWifiNetworks.remove(network);
+        }
+    };
+    private final Object wifiNetworkCallbackLock = new Object();
+    private volatile boolean shutdown;
+    private volatile boolean wifiNetworkCallbackRegistered;
+    private long wifiNetworkCallbackRegisterBackoffUntilMs;
+    private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
+        this(context, defaultHttpClient(), System::nanoTime);
+    }
+
+    OkHttpDownloadExecutor(Context context, LongSupplier monotonicTimeNs) {
+        this(context, defaultHttpClient(), monotonicTimeNs);
+    }
+
+    OkHttpDownloadExecutor(Context context, OkHttpClient defaultClient) {
+        this(context, defaultClient, System::nanoTime);
+    }
+
+    OkHttpDownloadExecutor(Context context, OkHttpClient defaultClient, LongSupplier monotonicTimeNs) {
         this.context = context.getApplicationContext();
-        this.defaultClient = new OkHttpClient.Builder().followRedirects(true).followSslRedirects(false).build();
+        this.connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        this.defaultClient = Objects.requireNonNull(defaultClient, "defaultClient");
+        this.monotonicTimeNs = monotonicTimeNs != null ? monotonicTimeNs : System::nanoTime;
+    }
+
+    private static OkHttpClient defaultHttpClient() {
+        return new OkHttpClient.Builder().followRedirects(true).followSslRedirects(false).build();
     }
 
     public ActiveDownload getActive(String id) {
         return activeDownloads.get(id);
+    }
+
+    public long[] progressBytes(String id) {
+        ActiveDownload active = activeDownloads.get(id);
+        if (active == null) {
+            return new long[] { 0L, 0L };
+        }
+        return new long[] { active.bytesWritten, active.bytesTotal };
     }
 
     int availableTransferSlots() {
@@ -134,7 +190,8 @@ public class OkHttpDownloadExecutor {
                 ensureDestinationParentDirectory(destinationFile);
             } catch (IOException setupError) {
                 active.state = State.ERROR;
-                active.errorMessage = setupError.getMessage() != null ? setupError.getMessage() : "Download failed";
+                active.errorMessage =
+                    setupError.getMessage() != null && !setupError.getMessage().isEmpty() ? setupError.getMessage() : "Download failed";
                 completionListener.onFinished(id, false, false, active.errorMessage);
                 return;
             }
@@ -245,6 +302,8 @@ public class OkHttpDownloadExecutor {
                             long written = 0L;
                             int read;
                             int lastReportedPercent = -1;
+                            boolean hasReportedProgress = false;
+                            long lastReportedAtNs = 0L;
                             while ((read = input.read(buffer)) != -1) {
                                 if (active.cancelled.get()) {
                                     finishCancelled(active, tempFile, id, completionListener);
@@ -257,9 +316,14 @@ public class OkHttpDownloadExecutor {
                                     active.progress = Math.min(1f, (float) written / (float) total);
                                 }
                                 int percent = (int) (active.progress * 100f);
-                                if (percent != lastReportedPercent) {
-                                    lastReportedPercent = percent;
-                                    reporter.reportProgress(id, active.progress);
+                                if (percent != lastReportedPercent && percent < 100) {
+                                    long nowNs = monotonicTimeNs.getAsLong();
+                                    if (!hasReportedProgress || nowNs - lastReportedAtNs >= PROGRESS_REPORT_INTERVAL_NS) {
+                                        lastReportedPercent = percent;
+                                        lastReportedAtNs = nowNs;
+                                        hasReportedProgress = true;
+                                        reporter.reportProgress(id, active.progress);
+                                    }
                                 }
                             }
                         }
@@ -287,7 +351,7 @@ public class OkHttpDownloadExecutor {
                     String message = e.getMessage();
                     if (DownloadConnectionRetry.isFilesystemIoMessage(message)) {
                         active.state = State.ERROR;
-                        active.errorMessage = message != null ? message : "Download failed";
+                        active.errorMessage = message != null && !message.isEmpty() ? message : "Download failed";
                         completionListener.onFinished(id, false, false, active.errorMessage);
                         return;
                     }
@@ -321,7 +385,7 @@ public class OkHttpDownloadExecutor {
                         continue attemptLoop;
                     }
                     active.state = State.ERROR;
-                    active.errorMessage = message != null ? message : "Download failed";
+                    active.errorMessage = message != null && !message.isEmpty() ? message : "Download failed";
                     completionListener.onFinished(id, false, false, active.errorMessage);
                     return;
                 } catch (RuntimeException e) {
@@ -414,7 +478,7 @@ public class OkHttpDownloadExecutor {
         if (wifiNetwork == null) {
             throw new IllegalStateException("Wi-Fi required for this download");
         }
-        return defaultClient.newBuilder().socketFactory(wifiNetwork.getSocketFactory()).build();
+        return defaultClient.newBuilder().socketFactory(new NetworkBoundSocketFactory(wifiNetwork)).build();
     }
 
     Network resolveWifiNetworkForTransfer(String network) {
@@ -424,18 +488,145 @@ public class OkHttpDownloadExecutor {
         return findWifiNetwork();
     }
 
+    private boolean wifiNetworkCallbacksSupported() {
+        if (wifiNetworkCallbackSupported != null) {
+            return wifiNetworkCallbackSupported;
+        }
+        boolean supported;
+        try {
+            new NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build();
+            supported = true;
+        } catch (Throwable ignored) {
+            supported = false;
+        }
+        wifiNetworkCallbackSupported = supported;
+        return supported;
+    }
+
+    private void ensureWifiNetworkCallback() {
+        synchronized (wifiNetworkCallbackLock) {
+            if (shutdown || wifiNetworkCallbackRegistered || connectivityManager == null || !wifiNetworkCallbacksSupported()) {
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (now < wifiNetworkCallbackRegisterBackoffUntilMs) {
+                return;
+            }
+            try {
+                NetworkRequest request = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+                connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
+                wifiNetworkCallbackRegistered = true;
+                wifiNetworkCallbackRegisterBackoffUntilMs = 0L;
+            } catch (RuntimeException registrationFailure) {
+                wifiNetworkCallbackRegisterBackoffUntilMs = now + WIFI_CALLBACK_REGISTER_BACKOFF_MS;
+            }
+        }
+    }
+
     private Network findWifiNetwork() {
-        ConnectivityManager connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (connectivityManager == null) {
+        if (shutdown || connectivityManager == null) {
             return null;
         }
-        for (Network network : connectivityManager.getAllNetworks()) {
-            NetworkCapabilities capabilities = connectivityManager.getNetworkCapabilities(network);
-            if (capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+        Network active = connectivityManager.getActiveNetwork();
+        if (active != null && isWifiNetworkUsable(active)) {
+            return active;
+        }
+        ensureWifiNetworkCallback();
+        if (!wifiNetworkCallbackRegistered) {
+            return null;
+        }
+        Network tracked = firstUsableTrackedWifiNetwork();
+        if (tracked != null) {
+            return tracked;
+        }
+        long deadline = SystemClock.uptimeMillis() + WIFI_DISCOVERY_WAIT_MS;
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (shutdown) {
+                return null;
+            }
+            tracked = firstUsableTrackedWifiNetwork();
+            if (tracked != null) {
+                return tracked;
+            }
+            try {
+                Thread.sleep(WIFI_DISCOVERY_POLL_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private Network firstUsableTrackedWifiNetwork() {
+        for (Network network : trackedWifiNetworks) {
+            if (network != null && isWifiNetworkUsable(network)) {
                 return network;
             }
         }
         return null;
+    }
+
+    public void shutdown() {
+        synchronized (wifiNetworkCallbackLock) {
+            shutdown = true;
+            if (wifiNetworkCallbackRegistered && connectivityManager != null) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(wifiNetworkCallback);
+                } catch (RuntimeException ignored) {
+                    // Already unregistered or process is tearing down.
+                }
+                wifiNetworkCallbackRegistered = false;
+            }
+            trackedWifiNetworks.clear();
+        }
+    }
+
+    public boolean cancelUnlessCommitted(String id, File destinationFile) {
+        ActiveDownload active = activeDownloads.get(id);
+        if (active == null) {
+            return false;
+        }
+        synchronized (active) {
+            if (active.state == State.DONE) {
+                return false;
+            }
+        }
+        return cancelUnlessCommittedLocked(active, id, destinationFile);
+    }
+
+    private boolean cancelUnlessCommittedLocked(ActiveDownload active, String id, File destinationFile) {
+        synchronized (active) {
+            if (active.state == State.DONE || active.cancelled.get()) {
+                return false;
+            }
+            active.cancelled.set(true);
+        }
+        Call call = active.call;
+        if (call != null) {
+            call.cancel();
+        }
+        synchronized (active) {
+            if (active.state == State.DONE) {
+                return false;
+            }
+            File temp = active.tempFile;
+            if (temp != null && temp.exists()) {
+                temp.delete();
+            }
+            File committed = active.committedDestination;
+            if (committed != null && committed.exists()) {
+                committed.delete();
+            }
+        }
+        activeDownloads.remove(id, active);
+        return true;
     }
 
     public boolean cancel(String id, File destinationFile) {
@@ -469,8 +660,17 @@ public class OkHttpDownloadExecutor {
 
     public void clearCompleted(String id) {
         ActiveDownload active = activeDownloads.get(id);
-        if (active != null && (active.state == State.DONE || active.state == State.ERROR || active.state == State.CANCELLED)) {
-            activeDownloads.remove(id, active);
+        if (active != null) {
+            clearCompleted(active);
+        }
+    }
+
+    public void clearCompleted(ActiveDownload reserved) {
+        if (reserved == null) {
+            return;
+        }
+        if (reserved.state == State.DONE || reserved.state == State.ERROR || reserved.state == State.CANCELLED) {
+            activeDownloads.remove(reserved.id, reserved);
         }
     }
 
@@ -478,12 +678,15 @@ public class OkHttpDownloadExecutor {
         if (!"wifi-only".equals(network)) {
             return true;
         }
-        Network wifi = resolveWifiNetworkForTransfer(network);
-        return wifi != null && isWifiNetworkUsable(wifi);
+        try {
+            Network wifi = resolveWifiNetworkForTransfer(network);
+            return wifi != null && isWifiNetworkUsable(wifi);
+        } catch (RuntimeException discoveryFailure) {
+            return false;
+        }
     }
 
     private boolean isWifiNetworkUsable(Network network) {
-        ConnectivityManager connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (connectivityManager == null || network == null) {
             return false;
         }

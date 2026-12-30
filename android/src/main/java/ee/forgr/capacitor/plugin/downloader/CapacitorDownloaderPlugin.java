@@ -743,8 +743,16 @@ public class CapacitorDownloaderPlugin extends Plugin {
                                 return;
                             }
                             long[] bytes = okHttpDownloadExecutor.progressBytes(childId);
-                            notifyBatchProgress(batchId, fileRequest.index, progress, bytes[0], bytes[1]);
-                            okHttpProgressNotifier.update(batchId, batch.overallProgress());
+                            batch.updateFileProgress(fileRequest.index, progress);
+                            float overall = batch.overallProgress();
+                            // A child stop can retire this generation while progress is being calculated.
+                            synchronized (okHttpBatchHandoffLock) {
+                                if (!ownsBatch(batchId, batch) || batch.failed.get() || batch.cancelled.get()) {
+                                    return;
+                                }
+                                emitBatchProgress(batchId, fileRequest.index, progress, overall, bytes[0], bytes[1]);
+                                okHttpProgressNotifier.update(batchId, overall);
+                            }
                         }),
                     (childId, success, cancelled, errorMessage) ->
                         handler.post(() -> {
@@ -872,7 +880,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
             if (batch == null || batch.generation != child.generation || ownership == null || ownership.generation != child.generation) {
                 return false;
             }
-            // A committed file may still have its success callback queued. Let it finish normally.
+            // A terminal transfer may still have its success or failure callback queued.
             File destination = ownership.fileRequests.get(child.fileIndex).destinationFile;
             boolean cancelled = okHttpDownloadExecutor.cancelUnlessCommitted(id, destination);
             if (cancelled) {
@@ -1088,8 +1096,10 @@ public class CapacitorDownloaderPlugin extends Plugin {
         }
 
         batch.updateFileProgress(fileIndex, fileProgress);
-        float overall = batch.overallProgress();
+        emitBatchProgress(batchId, fileIndex, fileProgress, batch.overallProgress(), bytesWritten, bytesTotal);
+    }
 
+    private void emitBatchProgress(String batchId, int fileIndex, float fileProgress, float overall, long bytesWritten, long bytesTotal) {
         JSObject progressData = new JSObject();
         progressData.put("id", batchId);
         progressData.put("progress", overall);

@@ -148,6 +148,28 @@ final class DownloadDestinationStoreTests: XCTestCase {
         super.tearDown()
     }
 
+    func testRemovalRequiresCurrentDestinationToken() {
+        let stale = store.setDestination("old.bin", for: "task")
+        let current = store.setDestination("new.bin", for: "task")
+        XCTAssertFalse(store.removeDestination(for: "task", matchingToken: stale))
+        XCTAssertEqual(store.takeDestination(for: "task"), "new.bin")
+        XCTAssertFalse(store.removeDestination(for: "task", matchingToken: current))
+
+        let token = store.setDestination("owned.bin", for: "task")
+        XCTAssertTrue(store.removeDestination(for: "task", matchingToken: token))
+        XCTAssertNil(store.takeDestination(for: "task"))
+        XCTAssertFalse(store.removeDestination(for: "task", matchingToken: token))
+    }
+
+    func testRehydratedDestinationsCanBeTakenAndRemovedWithoutTokens() {
+        defaults.set(["take": "a.bin", "remove": "b.bin"], forKey: DownloadDestinationStore.userDefaultsKey)
+        store = DownloadDestinationStore(defaults: defaults)
+        XCTAssertFalse(store.removeDestination(for: "take", matchingToken: UUID()))
+        XCTAssertEqual(store.takeDestination(for: "take"), "a.bin")
+        store.removeDestination(for: "remove")
+        XCTAssertNil(store.takeDestination(for: "remove"))
+    }
+
     func testSetAndTakeDestination() {
         store.setDestination("downloads/file.zip", for: "task-1")
 
@@ -517,6 +539,111 @@ final class DownloadSingleStartupTests: XCTestCase {
         plugin.tearDownBatchForTests(batchId: "batch-reserve")
     }
 
+}
+
+extension DownloadSingleStartupTests {
+    func testDeallocationDuringContinuedProcessingPreservesReplacement() throws {
+        try checkDeallocatedStart(continued: true, replace: true)
+    }
+
+    func testDeallocationDuringPersistencePreservesReplacement() throws {
+        try checkDeallocatedStart(continued: false, replace: true)
+    }
+
+    func testDeallocationWithoutReplacementRemovesDestination() throws {
+        try checkDeallocatedStart(continued: false, replace: false)
+    }
+
+    private func checkDeallocatedStart(continued: Bool, replace: Bool) throws {
+        let id = UUID().uuidString
+        let release = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
+        defer { release() }
+        var original: CapacitorDownloaderPlugin? = CapacitorDownloaderPlugin()
+        weak var weakOriginal = original
+        var fallback: (() -> Void)?
+        original?.continuedProcessingForTests.testingSubmitHandler = { _, _, _, _, resume in fallback = resume }
+        let rejected = expectation(description: "original rejected")
+        original?.download(try XCTUnwrap(CAPPluginCall(
+            callbackId: "original", methodName: "download",
+            options: [
+                "id": id, "url": "https://example.invalid/a", "destination": "old.bin",
+                "iosContinuedProcessing": continued, "title": "Original"
+            ],
+            success: { _, _ in XCTFail("original should reject") },
+            error: { error in
+                XCTAssertEqual(error?.message, "Download plugin was deallocated before the download could start")
+                rejected.fulfill()
+            }
+        )))
+        XCTAssertEqual(original?.hasRegisteredTask(id: id), !continued)
+        original = nil
+        XCTAssertNil(weakOriginal)
+
+        let replacement = CapacitorDownloaderPlugin()
+        replacement.skipSingleTaskResumeForTests = true
+        var pending = [rejected]
+        if replace {
+            let resolved = expectation(description: "replacement resolved")
+            pending.append(resolved)
+            replacement.download(try XCTUnwrap(CAPPluginCall(
+                callbackId: "replacement", methodName: "download",
+                options: ["id": id, "url": "https://example.invalid/b", "destination": "new.bin"],
+                success: { _, _ in resolved.fulfill() }, error: { XCTFail($0?.message ?? "unexpected rejection") }
+            )))
+        }
+        if continued { try XCTUnwrap(fallback)() }
+        release()
+        wait(for: pending, timeout: 2)
+        XCTAssertEqual(DownloadDestinationStore.shared.takeDestination(for: id), replace ? "new.bin" : nil)
+        if replace {
+            replacement.stop(try XCTUnwrap(CAPPluginCall(
+                callbackId: "stop", methodName: "stop", options: ["id": id],
+                success: { _, _ in }, error: { XCTFail($0?.message ?? "stop failed") }
+            )))
+        }
+    }
+
+    func testDeallocatedBatchPreservesReplacementDestinationAndHeader() throws {
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        let store = DownloadBatchStore(defaults: defaults)
+        let release = DownloadDestinationStore.shared.testing_holdPersistenceQueue()
+        defer { release() }
+        var original: CapacitorDownloaderPlugin? = CapacitorDownloaderPlugin(batchStore: store)
+        weak var weakOriginal = original
+        let rejected = expectation(description: "original batch rejected")
+        let files: JSArray = [["url": "https://example.invalid/a", "destination": "old.bin"]]
+        original?.download(try XCTUnwrap(CAPPluginCall(
+            callbackId: "original", methodName: "download", options: ["id": id, "files": files],
+            success: { _, _ in XCTFail("original should reject") },
+            error: { error in
+                XCTAssertEqual(error?.message, "Download plugin was deallocated before the batch could start")
+                rejected.fulfill()
+            }
+        )))
+        let generation = try XCTUnwrap(original?.batchCoordinatorForTests.generation(for: id))
+        original = nil
+        XCTAssertNil(weakOriginal)
+
+        let replacement = CapacitorDownloaderPlugin(batchStore: store)
+        replacement.skipBatchTaskResumeForTests = true
+        defer { replacement.tearDownBatchForTests(batchId: id) }
+        let resolved = expectation(description: "replacement batch resolved")
+        let newFiles: JSArray = [["url": "https://example.invalid/b", "destination": "new.bin"]]
+        replacement.download(try XCTUnwrap(CAPPluginCall(
+            callbackId: "replacement", methodName: "download",
+            options: ["id": id, "files": newFiles, "lengthHeader": "X-New-Length"],
+            success: { _, _ in resolved.fulfill() }, error: { XCTFail($0?.message ?? "unexpected rejection") }
+        )))
+        let coordinator = replacement.batchCoordinatorForTests
+        XCTAssertEqual(coordinator.generation(for: id), generation)
+        let child = coordinator.fileTaskId(batchId: id, generation: generation, fileIndex: 0)
+        release()
+        wait(for: [rejected, resolved], timeout: 2)
+        XCTAssertEqual(DownloadDestinationStore.shared.takeDestination(for: child), "new.bin")
+        XCTAssertEqual(DownloadLengthHeaderStore.shared.headerName(for: child), "X-New-Length")
+    }
 }
 
 private final class RecordedContinuedTask {

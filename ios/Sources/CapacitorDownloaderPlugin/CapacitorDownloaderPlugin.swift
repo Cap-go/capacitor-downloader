@@ -245,7 +245,8 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     private func removeTask(
         for id: String,
         completing task: URLSessionDownloadTask,
-        inSessionIdentifier sessionIdentifier: String
+        inSessionIdentifier sessionIdentifier: String,
+        clearLengthHeader: Bool = true
     ) {
         tasksLock.lock()
         defer { tasksLock.unlock() }
@@ -262,7 +263,9 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             taskIdentifier: task.taskIdentifier
         )
         taskGenerations.removeValue(forKey: key)
-        DownloadLengthHeaderStore.shared.clear(for: id)
+        if clearLengthHeader {
+            DownloadLengthHeaderStore.shared.clear(for: id)
+        }
     }
 
     private func normalizedLengthHeader(from call: CAPPluginCall) -> String? {
@@ -657,7 +660,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        guard let generation = reserveSingleDownloadStart(
+        guard let reserved = reserveSingleDownloadStart(
             id: id,
             destination: destination,
             lengthHeader: normalizedLengthHeader(from: call)
@@ -665,6 +668,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Download already exists")
             return
         }
+        let generation = reserved.generation
 
         DownloadCompletedNotificationStore.shared.setText(
             call.getString("downloadCompletedNotificationText"),
@@ -701,7 +705,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             request: continuedRequest
         ) { [weak self] useForeground in
             guard let self else {
-                DownloadDestinationStore.shared.removeDestination(for: id)
+                DownloadDestinationStore.shared.removeDestination(for: id, matchingToken: reserved.destinationToken)
                 call.reject("Download plugin was deallocated before the download could start")
                 return
             }
@@ -745,7 +749,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             DownloadDestinationStore.shared.flushPersistence { [weak self] in
                 guard let self else {
                     task.cancel()
-                    DownloadDestinationStore.shared.removeDestination(for: id)
+                    DownloadDestinationStore.shared.removeDestination(for: id, matchingToken: reserved.destinationToken)
                     call.reject("Download plugin was deallocated before the download could start")
                     return
                 }
@@ -787,11 +791,16 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         let useForeground: Bool
     }
 
+    private struct ReservedSingleStart {
+        let generation: UInt64
+        let destinationToken: UUID
+    }
+
     private func reserveSingleDownloadStart(
         id: String,
         destination: String,
         lengthHeader: String?
-    ) -> UInt64? {
+    ) -> ReservedSingleStart? {
         tasksLock.lock()
         guard tasks[id] == nil, pendingDownloadStarts.insert(id).inserted else {
             tasksLock.unlock()
@@ -806,10 +815,10 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadGenerations[id] = generation
         DownloadIdGenerationStore.shared.setGeneration(generation, forDownloadId: id)
         pendingSingleStartGenerations[id] = generation
-        DownloadDestinationStore.shared.setDestination(destination, for: id)
+        let token = DownloadDestinationStore.shared.setDestination(destination, for: id)
         DownloadLengthHeaderStore.shared.setHeaderName(lengthHeader, for: id)
         tasksLock.unlock()
-        return generation
+        return ReservedSingleStart(generation: generation, destinationToken: token)
     }
 
     private func isPendingSingleDownloadStartCurrent(id: String, generation: UInt64) -> Bool {
@@ -1026,12 +1035,12 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             let batchSession = self.downloadSession(allowsCellularAccess: !wifiOnly, preferForegroundCapable: useForeground)
             let batchSessionIdentifier = self.sessionIdentifier(for: batchSession)
-            var stagedTasks: [(taskId: String, task: URLSessionDownloadTask)] = []
+            var stagedTasks: [StagedBatchTask] = []
             var childRegistrations: [(taskId: String, fileIndex: Int)] = []
 
             for (index, entry) in parsed.enumerated() {
                 let taskId = self.batchCoordinator.fileTaskId(batchId: batchId, generation: generation, fileIndex: index)
-                DownloadDestinationStore.shared.setDestination(entry.destination, for: taskId)
+                let token = DownloadDestinationStore.shared.setDestination(entry.destination, for: taskId)
                 registerLengthHeaderOption(lengthHeader, for: taskId)
 
                 var request = URLRequest(url: entry.url)
@@ -1041,7 +1050,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
 
                 let task = batchSession.downloadTask(with: request)
                 task.taskDescription = taskId
-                stagedTasks.append((taskId, task))
+                stagedTasks.append(StagedBatchTask(taskId: taskId, task: task, destinationToken: token))
                 childRegistrations.append((taskId, index))
             }
 
@@ -1049,8 +1058,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 guard let self else {
                     for staged in stagedTasks {
                         staged.task.cancel()
-                        DownloadDestinationStore.shared.removeDestination(for: staged.taskId)
-                        DownloadLengthHeaderStore.shared.clear(for: staged.taskId)
+                        staged.removeDestinationIfOwned()
                     }
                     call.reject("Download plugin was deallocated before the batch could start")
                     return
@@ -1110,13 +1118,30 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private struct StagedBatchTask {
+        let taskId: String
+        let task: URLSessionDownloadTask
+        let destinationToken: UUID
+
+        func removeDestinationIfOwned() {
+            if DownloadDestinationStore.shared.removeDestination(for: taskId, matchingToken: destinationToken) {
+                DownloadLengthHeaderStore.shared.clear(for: taskId)
+            }
+        }
+    }
+
     /// Cancels the transfers of a batch that was stopped while they were being created. They are published before the
     /// batch is checked again, so a `stop` that comes after that check cancels them itself through `cancelBatchTasks`.
-    private func discardStagedBatchTasks(_ stagedTasks: [(taskId: String, task: URLSessionDownloadTask)], session: URLSession) {
+    private func discardStagedBatchTasks(_ stagedTasks: [StagedBatchTask], session: URLSession) {
         for staged in stagedTasks {
             staged.task.cancel()
-            removeTask(for: staged.taskId, completing: staged.task, in: session)
-            DownloadDestinationStore.shared.removeDestination(for: staged.taskId)
+            removeTask(
+                for: staged.taskId,
+                completing: staged.task,
+                inSessionIdentifier: sessionIdentifier(for: session),
+                clearLengthHeader: false
+            )
+            staged.removeDestinationIfOwned()
             clearRetryBudget(for: staged.taskId)
             batchCoordinator.unregisterChildTask(staged.taskId)
         }

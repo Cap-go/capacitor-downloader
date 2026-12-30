@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -411,6 +413,16 @@ public class CapacitorDownloaderPluginCancelFilesTest {
     }
 
     @Test(timeout = 20_000)
+    public void cancelFilesOnLargeBatchEmitsNoTerminalEventWhenServerSucceeds() throws Exception {
+        assertCancellingWholeLargeBatchEmitsNoTerminalEvent("large-all-cancelled-ok", 200);
+    }
+
+    @Test(timeout = 20_000)
+    public void cancelFilesOnLargeBatchEmitsNoTerminalEventWhenServerReturnsHttpError() throws Exception {
+        assertCancellingWholeLargeBatchEmitsNoTerminalEvent("large-all-cancelled-404", 404);
+    }
+
+    @Test(timeout = 20_000)
     public void failOkHttpBatchIgnoresAlreadyCancelledFileUnderLock() throws Exception {
         String batchId = "fail-cancelled-race";
         byte[] payload = "survive".getBytes(StandardCharsets.UTF_8);
@@ -464,6 +476,110 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         PluginCall dmCall = mockCancelCall("dm-batch", null, false);
         plugin.cancelFiles(dmCall);
         verify(dmCall).reject("Cancelling individual files is only supported for OkHttp batches on Android");
+    }
+
+    /**
+     * Cancels a whole batch whose first four files hold every transfer slot. If a running file were cancelled while
+     * targets are still queued, the freed worker would start those targets. The executor below then holds the cancel call
+     * until one of them has settled, so a wrong cancellation order always emits a terminal event instead of racing.
+     */
+    private void assertCancellingWholeLargeBatchEmitsNoTerminalEvent(String batchId, int queuedStatusCode) throws Exception {
+        int fileCount = 200;
+        int activeCount = 4;
+        byte[] payload = "large-batch".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch slotsOccupied = new CountDownLatch(activeCount);
+        CountDownLatch releaseActive = trackLatch(new CountDownLatch(1));
+        // The single freed worker only sends a second queued request once its first queued file has settled.
+        CountDownLatch queuedFileSettled = trackLatch(new CountDownLatch(2));
+        Set<String> requestedPaths = ConcurrentHashMap.newKeySet();
+        Set<String> activePaths = new HashSet<>();
+        for (int index = 0; index < activeCount; index++) {
+            activePaths.add("/file-" + index);
+        }
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getPath();
+                    requestedPaths.add(path);
+                    if (activePaths.contains(path)) {
+                        slotsOccupied.countDown();
+                        try {
+                            releaseActive.await(15, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    } else {
+                        queuedFileSettled.countDown();
+                    }
+                    return new MockResponse()
+                        .setResponseCode(queuedStatusCode)
+                        .setBody(new okio.Buffer().write(payload))
+                        .addHeader("Content-Length", String.valueOf(payload.length));
+                }
+            }
+        );
+
+        List<String> childIds = new ArrayList<>();
+        AtomicBoolean cancelledRunningBeforeQueued = new AtomicBoolean(false);
+        okHttpDownloadExecutor.shutdown();
+        okHttpDownloadExecutor = new OkHttpDownloadExecutor(context) {
+            @Override
+            public boolean cancelUnlessCommitted(String id, File destinationFile) {
+                boolean cancelled = super.cancelUnlessCommitted(id, destinationFile);
+                if (!cancelledRunningBeforeQueued.get() && hasWaitingTransfer(this, childIds)) {
+                    cancelledRunningBeforeQueued.set(true);
+                    try {
+                        queuedFileSettled.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return cancelled;
+            }
+        };
+        setField(plugin, "okHttpDownloadExecutor", okHttpDownloadExecutor);
+
+        String[] destinations = registerDestinations(batchId, fileCount);
+        startBatch(batchId, destinations);
+        assertTrue(slotsOccupied.await(10, TimeUnit.SECONDS));
+
+        DownloadBatchState batch = getBatchesMap().get(batchId);
+        assertNotNull(batch);
+        List<Integer> allIndexes = new ArrayList<>();
+        for (int index = 0; index < fileCount; index++) {
+            allIndexes.add(index);
+            childIds.add(DownloadBatchState.fileTaskId(batchId, batch.generation, index));
+        }
+        assertTrue(hasWaitingTransfer(okHttpDownloadExecutor, childIds));
+
+        List<Integer> dropped = invokeCancelFiles(batchId, null, false);
+
+        // Drain every worker, then deliver all callbacks they posted, before looking at the events.
+        releaseActive.countDown();
+        okHttpTransferExecutor.shutdown();
+        assertTrue(okHttpTransferExecutor.awaitTermination(10, TimeUnit.SECONDS));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+
+        assertEquals("downloadFailed events", Collections.emptyList(), failedEvents);
+        assertEquals("downloadCompleted events", Collections.emptyList(), completedEvents);
+        assertEquals(allIndexes, dropped);
+        assertFalse("running files must be cancelled after queued ones", cancelledRunningBeforeQueued.get());
+        assertEquals("queued files must never reach the server", activePaths, requestedPaths);
+        assertFalse(getBatchesMap().containsKey(batchId));
+        for (String destination : destinations) {
+            assertFalse(destinationFile(destination).exists());
+        }
+    }
+
+    private static boolean hasWaitingTransfer(OkHttpDownloadExecutor transferExecutor, List<String> childIds) {
+        for (String childId : childIds) {
+            OkHttpDownloadExecutor.ActiveDownload active = transferExecutor.getActive(childId);
+            if (active != null && active.state == OkHttpDownloadExecutor.State.PENDING) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void installSlotControlledDispatcher(

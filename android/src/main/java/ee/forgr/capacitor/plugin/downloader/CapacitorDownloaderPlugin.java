@@ -1761,21 +1761,16 @@ public class CapacitorDownloaderPlugin extends Plugin {
                 }
 
                 Set<Integer> targetIndexes = resolveTargetFileIndexes(fileIndexesArray, ownership.fileRequests.size());
+                Set<Integer> droppedIndexes = new TreeSet<>();
+                // Drop queued targets first: cancelling a running file frees its worker, which would otherwise start a
+                // queued target that could finish or fail before this loop reaches it.
+                dropOkHttpBatchFiles(batch, ownership, targetIndexes, true, droppedIndexes);
+                if (!onlyWaiting) {
+                    dropOkHttpBatchFiles(batch, ownership, targetIndexes, false, droppedIndexes);
+                }
                 JSArray cancelledIndexes = new JSArray();
-                for (int fileIndex : targetIndexes) {
-                    if (batch.isFileCompleted(fileIndex) || batch.isFileCancelled(fileIndex)) {
-                        continue;
-                    }
-                    BatchFileRequest fileRequest = ownership.fileRequests.get(fileIndex);
-                    String childId = DownloadBatchState.fileTaskId(id, batch.generation, fileIndex);
-                    boolean dropped = onlyWaiting
-                        ? okHttpDownloadExecutor.cancelIfWaiting(childId)
-                        : okHttpDownloadExecutor.cancelUnlessCommitted(childId, fileRequest.destinationFile);
-                    if (dropped && batch.markFileCancelled(fileIndex)) {
-                        cancelledIndexes.put(fileIndex);
-                        batch.ownedChildIds.remove(childId);
-                        unregisterBatchChild(id, childId);
-                    }
+                for (int fileIndex : droppedIndexes) {
+                    cancelledIndexes.put(fileIndex);
                 }
 
                 JSObject result = new JSObject();
@@ -1828,6 +1823,30 @@ public class CapacitorDownloaderPlugin extends Plugin {
             return;
         }
         call.reject("Download not found");
+    }
+
+    /** Cancels the targeted files that did not finish yet and records them. Call it with okHttpBatchHandoffLock held. */
+    private void dropOkHttpBatchFiles(
+        DownloadBatchState batch,
+        OkHttpBatchOwnership ownership,
+        Set<Integer> targetIndexes,
+        boolean waitingOnly,
+        Set<Integer> droppedIndexes
+    ) {
+        for (int fileIndex : targetIndexes) {
+            if (batch.isFileCompleted(fileIndex) || batch.isFileCancelled(fileIndex)) {
+                continue;
+            }
+            String childId = DownloadBatchState.fileTaskId(batch.batchId, batch.generation, fileIndex);
+            boolean dropped = waitingOnly
+                ? okHttpDownloadExecutor.cancelIfWaiting(childId)
+                : okHttpDownloadExecutor.cancelUnlessCommitted(childId, ownership.fileRequests.get(fileIndex).destinationFile);
+            if (dropped && batch.markFileCancelled(fileIndex)) {
+                droppedIndexes.add(fileIndex);
+                batch.ownedChildIds.remove(childId);
+                unregisterBatchChild(batch.batchId, childId);
+            }
+        }
     }
 
     private static Set<Integer> resolveTargetFileIndexes(JSArray fileIndexesArray, int fileCount) {

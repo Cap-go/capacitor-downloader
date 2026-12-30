@@ -3,6 +3,7 @@ package ee.forgr.capacitor.plugin.downloader;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -20,6 +21,7 @@ import android.content.Context;
 import android.database.MatrixCursor;
 import android.os.Looper;
 import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import java.lang.reflect.Field;
 import java.util.Map;
@@ -28,11 +30,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
@@ -92,6 +96,76 @@ public class CapacitorDownloaderPluginBatchEntryTest {
 
         verify(call, timeout(5000)).resolve(any());
         verify(downloadManager, never()).enqueue(any(DownloadManager.Request.class));
+    }
+
+    @Test
+    public void stoppingOkHttpChildFailsItsBatchAndCancelsTheSibling() throws Exception {
+        ExecutorService workers = Mockito.mock(ExecutorService.class);
+        setField(plugin, "okHttpTransferExecutor", workers);
+        PluginCall failed = Mockito.mock(PluginCall.class);
+        when(failed.getString("eventName")).thenReturn("downloadFailed");
+        plugin.addListener(failed);
+        PluginCall completed = Mockito.mock(PluginCall.class);
+        when(completed.getString("eventName")).thenReturn("downloadCompleted");
+        plugin.addListener(completed);
+
+        String batchId = "stop-child";
+        PluginCall download = buildBatchCallWithDestinations(batchId, new String[] { "files/a.bin", "files/b.bin" }, "okhttp");
+        when(download.getString("downloadFailedNotificationText")).thenReturn("Batch failed");
+        plugin.download(download);
+        ArgumentCaptor<JSObject> result = ArgumentCaptor.forClass(JSObject.class);
+        verify(download).resolve(result.capture());
+        JSONArray children = result.getValue().getJSONArray("childTaskIds");
+        ArgumentCaptor<Runnable> transfers = ArgumentCaptor.forClass(Runnable.class);
+        verify(workers, times(2)).execute(transfers.capture());
+
+        PluginCall stop = Mockito.mock(PluginCall.class);
+        when(stop.getString("id")).thenReturn(children.getString(1));
+        try (var notifications = Mockito.mockStatic(DownloadCompletedNotificationPresenter.class)) {
+            plugin.stop(stop);
+            verify(stop).resolve(Mockito.argThat((data) -> data.optBoolean("removed")));
+            // Drain the stopped worker without network I/O, even on the original implementation.
+            transfers.getAllValues().get(1).run();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            notifications.verifyNoInteractions();
+        }
+
+        PluginCall status = Mockito.mock(PluginCall.class);
+        when(status.getString("id")).thenReturn(batchId);
+        plugin.checkStatus(status);
+        verify(status).reject("Download not found");
+        OkHttpDownloadExecutor executor = (OkHttpDownloadExecutor) getField(plugin, "okHttpDownloadExecutor").get(plugin);
+        assertNull(executor.getActive(children.getString(0)));
+        assertNull(executor.getActive(children.getString(1)));
+        transfers.getAllValues().get(0).run();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        ArgumentCaptor<JSObject> event = ArgumentCaptor.forClass(JSObject.class);
+        verify(failed).resolve(event.capture());
+        assertEquals(batchId, event.getValue().getString("id"));
+        assertEquals(1, event.getValue().getInt("fileIndex"));
+        assertEquals("Download was cancelled", event.getValue().getString("error"));
+        verify(completed, never()).resolve(any());
+    }
+
+    @Test
+    public void stoppingCommittedOkHttpChildLeavesItsPendingSuccessAlone() throws Exception {
+        setField(plugin, "okHttpTransferExecutor", Mockito.mock(ExecutorService.class));
+        PluginCall download = buildBatchCallWithDestinations("committed-child", new String[] { "files/a.bin" }, "okhttp");
+        plugin.download(download);
+        ArgumentCaptor<JSObject> result = ArgumentCaptor.forClass(JSObject.class);
+        verify(download).resolve(result.capture());
+        String childId = result.getValue().getJSONArray("childTaskIds").getString(0);
+        OkHttpDownloadExecutor executor = (OkHttpDownloadExecutor) getField(plugin, "okHttpDownloadExecutor").get(plugin);
+        OkHttpDownloadExecutor.ActiveDownload child = executor.getActive(childId);
+        child.state = OkHttpDownloadExecutor.State.DONE;
+
+        PluginCall stop = Mockito.mock(PluginCall.class);
+        when(stop.getString("id")).thenReturn(childId);
+        plugin.stop(stop);
+
+        verify(stop).resolve(Mockito.argThat((data) -> Boolean.FALSE.equals(data.getBool("removed"))));
+        assertSame(child, executor.getActive(childId));
+        assertFalse(child.cancelled.get());
     }
 
     @Test

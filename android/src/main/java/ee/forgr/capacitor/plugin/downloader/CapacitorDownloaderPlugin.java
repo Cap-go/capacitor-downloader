@@ -861,6 +861,30 @@ public class CapacitorDownloaderPlugin extends Plugin {
         }
     }
 
+    private boolean tryStopOkHttpBatchChild(PluginCall call, String id) {
+        DownloadBatchState.BatchIdParts child = resolveOwnedBatchChild(id);
+        if (child == null || !isCurrentOkHttpDownload(id)) {
+            return false;
+        }
+        synchronized (okHttpBatchHandoffLock) {
+            DownloadBatchState batch = batches.get(child.batchId);
+            OkHttpBatchOwnership ownership = okHttpBatches.get(child.batchId);
+            if (batch == null || batch.generation != child.generation || ownership == null || ownership.generation != child.generation) {
+                return false;
+            }
+            // A committed file may still have its success callback queued. Let it finish normally.
+            File destination = ownership.fileRequests.get(child.fileIndex).destinationFile;
+            boolean cancelled = okHttpDownloadExecutor.cancelUnlessCommitted(id, destination);
+            if (cancelled) {
+                // The batch can no longer succeed, but an explicit stop must not show a failure notification.
+                discardFailedNotificationText(batch.batchId, batch.generation);
+                failOkHttpBatch(batch, "Download was cancelled", child.fileIndex);
+            }
+            call.resolve(new JSObject().put("removed", cancelled));
+            return true;
+        }
+    }
+
     private void stopOkHttpBatch(PluginCall call, String batchId, List<BatchFileRequest> fileRequests) {
         DownloadBatchState batch = batches.get(batchId);
         if (batch == null) {
@@ -1659,6 +1683,10 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         if (batches.containsKey(id)) {
             stopBatch(call, id);
+            return;
+        }
+
+        if (tryStopOkHttpBatchChild(call, id)) {
             return;
         }
 

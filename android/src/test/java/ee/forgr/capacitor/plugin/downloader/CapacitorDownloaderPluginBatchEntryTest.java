@@ -215,6 +215,40 @@ public class CapacitorDownloaderPluginBatchEntryTest {
         verify(stop).resolve(Mockito.argThat((data) -> Boolean.FALSE.equals(data.getBool("removed"))));
     }
 
+    @Test
+    public void batchStopReleasesFailedChildIdBeforeQueuedCallback() throws Exception {
+        PluginCall failed = listenFor("downloadFailed");
+        String childId = runFirstOkHttpTransferAndPrepareStop(404, 0).getString("id");
+        OkHttpDownloadExecutor executor = (OkHttpDownloadExecutor) getField(plugin, "okHttpDownloadExecutor").get(plugin);
+        assertEquals(OkHttpDownloadExecutor.State.ERROR, executor.getActive(childId).state);
+
+        PluginCall stop = Mockito.mock(PluginCall.class);
+        when(stop.getString("id")).thenReturn("race");
+        plugin.stop(stop);
+        verify(stop).resolve(Mockito.argThat((data) -> data.optBoolean("removed")));
+
+        // Run single-download setup before the main thread delivers the old batch's HTTP 404.
+        ExecutorService setup = Mockito.mock(ExecutorService.class);
+        setField(plugin, "downloadManagerExecutor", setup);
+        PluginCall reuse = Mockito.mock(PluginCall.class);
+        when(reuse.getString("id")).thenReturn(childId);
+        when(reuse.getString("url")).thenReturn("https://example.com/reuse.bin");
+        when(reuse.getString("destination")).thenReturn("files/reuse.bin");
+        when(reuse.getString("androidHttpEngine")).thenReturn("okhttp");
+        plugin.download(reuse);
+        ArgumentCaptor<Runnable> start = ArgumentCaptor.forClass(Runnable.class);
+        verify(setup).execute(start.capture());
+        start.getValue().run();
+        verify(reuse).resolve(Mockito.argThat((data) -> childId.equals(data.getString("id"))));
+        OkHttpDownloadExecutor.ActiveDownload replacement = executor.getActive(childId);
+        assertNotNull(replacement);
+
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertSame(replacement, executor.getActive(childId));
+        assertFalse(replacement.cancelled.get());
+        verify(failed, never()).resolve(any());
+    }
+
     private PluginCall listenFor(String event) {
         PluginCall listener = Mockito.mock(PluginCall.class);
         when(listener.getString("eventName")).thenReturn(event);

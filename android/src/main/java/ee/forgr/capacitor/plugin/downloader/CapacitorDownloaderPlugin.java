@@ -864,7 +864,12 @@ public class CapacitorDownloaderPlugin extends Plugin {
         for (BatchFileRequest fileRequest : fileRequests) {
             String childId = DownloadBatchState.fileTaskId(batch.batchId, batch.generation, fileRequest.index);
             if (!batch.isFileCompleted(fileRequest.index)) {
+                OkHttpDownloadExecutor.ActiveDownload reservation = okHttpDownloadExecutor.getActive(childId);
                 okHttpDownloadExecutor.cancelUnlessCommitted(childId, fileRequest.destinationFile);
+                // Teardown discards queued failures, so release their reservations before the batch ID is freed.
+                if (reservation != null && reservation.state == OkHttpDownloadExecutor.State.ERROR) {
+                    okHttpDownloadExecutor.clearCompleted(reservation);
+                }
             }
         }
     }

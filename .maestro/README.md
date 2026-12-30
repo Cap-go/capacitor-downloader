@@ -1,50 +1,50 @@
-# Maestro flows (capacitor-downloader)
+# Downloader Maestro tests
 
-Native checks for multi-file batch downloads. Build and install the example app first (`example-app/`), then run flows from the repo root.
+Run from the repository root with Bun, Node 26, Java 21 and Maestro CLI 2.4.0.
+Use one dedicated simulator or emulator at a time. The runner binds 127.0.0.1:18765.
+Only a debug app built in Vite's maestro mode with the explicit downloaderE2E launch argument loads the test panel.
 
-## Prerequisites
+## Android
 
-- [Maestro CLI](https://maestro.mobile.dev/) installed
-- Plugin build from the repo root: `bun install && bun run build` (the example app depends on the local `file:..` package)
-- Example app synced and installed on a device or emulator:
-  - Android: `cd example-app && bun install && bun run build && bunx cap sync android`
-  - iOS: `cd example-app && bun install && bun run build && bunx cap sync ios`
+Start an emulator, set ANDROID_SERIAL to its serial, then run
 
-## Flows
-
-| Flow | Platform | Purpose |
-| --- | --- | --- |
-| `android/okhttp-batch-success.yaml` | Android | OkHttp batch completes (`downloadCompleted`, per-file DONE, sizes in output) |
-| `android/mixed-engine-batch-fail.yaml` | Android | Mixed-engine batch rejects with the plugin error message |
-| `ios/ios-batch-success.yaml` | iOS | Multi-file batch completes (`downloadCompleted`, per-file DONE, sizes in output) |
-| `ios/ios-batch-reject-url-and-files.yaml` | iOS | Rejects `url`+`destination` together with `files` (`Provide either url and destination or files, not both`) |
-
-## Run
-
-Android:
-
-```bash
-./scripts/maestro/run-android-flows.sh
-```
-
-iOS (local Mac with simulator or device):
-
-```bash
-./scripts/maestro/run-ios-flows.sh
-```
-
-Or from the repo root:
-
-```bash
+```sh
+bash scripts/maestro/prepare.sh android
+adb -s "$ANDROID_SERIAL" install -r build/downloader.apk
 bun run verify:maestro:android
+```
+
+The runner force-stops the example, waits for its activities to disappear and sets up adb reverse.
+Flows use unique directories and never clear application state.
+
+## iOS
+
+Set IOS_UDID to an available iPhone simulator identifier, then run
+
+```sh
+bash scripts/maestro/prepare.sh ios
 bun run verify:maestro:ios
 ```
 
-Single flow:
+Pass a flow path to either test script to run just that case, for example
+`bun run verify:maestro:ios .maestro/flows/kill-relaunch.yaml`.
+Find JUnit results and diagnostics under `build/maestro-<platform>/`.
 
-```bash
-maestro test .maestro/android/okhttp-batch-success.yaml
-maestro test .maestro/ios/ios-batch-success.yaml
-```
+## Coverage
 
-Each flow taps dedicated buttons in the example app so the harness does not preset the plugin outcome before `download()`.
+| Flow | Assertion |
+| --- | --- |
+| foreground-once | Exact file size and one completion through a two-second observation window |
+| background | Settings on iOS or Home on Android hides the app before Maestro releases the remaining response, then the same app returns with a complete file |
+| parallel-batch | Both requests overlap, both children finish with the expected sizes and one batch completion fires |
+| invalid-batch | Android rejects mixed engines. iOS rejects combining a single URL with files |
+| cancel-cleanup | Stop after positive partial progress, then verify the task and files are gone |
+| http-404, http-503 | Exact HTTP error and no output |
+| bad-url | Malformed host rejection |
+| unwritable | A file blocks the parent directory. Expect Cocoa error 516 or Android directory creation failure |
+| connection-loss | Drop a live socket after 64 KiB. Android must fail without output. iOS background URLSession must reconnect and deliver the complete MiB |
+| kill-relaunch | Stop the app during a 32 MiB transfer at 640 KiB/s. Check that no final file was published, clean up and complete a fresh download |
+
+The kill test checks recovery through a fresh download. It stops any surviving iOS task and removes test-owned staging files left by Android process death.
+The disconnect test exercises transport loss. It does not disable the device network.
+Neither platform provides a deterministic low-memory process kill in these CI jobs.

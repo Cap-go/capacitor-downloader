@@ -1,0 +1,7 @@
+appId: app.capgo.downloader
+---
+- runFlow: ../launch.yaml
+- tapOn: "parallel batch"
+- extendedWaitUntil:
+    visible: Passed parallel batch
+    timeout: 20000

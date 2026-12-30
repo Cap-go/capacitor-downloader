@@ -1,0 +1,13 @@
+appId: app.capgo.downloader
+---
+- runFlow: ../launch.yaml
+- tapOn: "interrupt"
+- extendedWaitUntil:
+    visible: Transfer in progress
+    timeout: 15000
+- stopApp
+- runFlow: ../launch.yaml
+- tapOn: recover
+- extendedWaitUntil:
+    visible: Passed recover
+    timeout: 20000

@@ -59,8 +59,16 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '21'
+      # The shared Java check has no version tags. Keep the Gradle checks pinned.
+      - uses: actions/checkout@v7
+        with:
+          repository: Cap-go/.github
+          ref: 7f74bfca59f135571ecc5f4cf88cf7503d0d8e70
+          path: .github/shared
+          sparse-checkout: actions/check-java-21
+          persist-credentials: false
       - name: Check Java 21
-        uses: Cap-go/.github/actions/check-java-21@main
+        uses: ./.github/shared/actions/check-java-21
       - name: Build
         id: build_code
         run: bun run verify:android
@@ -127,3 +135,72 @@ jobs:
       - name: Verify
         id: verify_code
         run: bun run verify:web
+
+  maestro_e2e:
+    name: Maestro E2E (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-latest
+          - platform: ios
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      MAESTRO_CLI_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '21'
+          cache: ${{ matrix.platform == 'android' && 'gradle' || '' }}
+      - name: Install Maestro
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLo maestro.zip https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.4.0/maestro.zip
+          echo "aea22ce67ab6718997ec990c58652ede0c2be8f10ac4799039ca3dce3390d634  maestro.zip" | shasum -a 256 -c -
+          unzip -q maestro.zip
+          echo "$RUNNER_TEMP/maestro/bin" >> "$GITHUB_PATH"
+      - name: Boot an available iPhone
+        if: matrix.platform == 'ios'
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available -j | jq -er 'first(.devices[][] | select(.name | startswith("iPhone")) | .udid)')
+          echo "IOS_UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+      - name: Build debug example
+        run: bash scripts/maestro/prepare.sh "${{ matrix.platform }}"
+      - name: Test on iOS
+        if: matrix.platform == 'ios'
+        run: bun run verify:maestro:ios
+      - name: Enable KVM
+        if: matrix.platform == 'android'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test on Android
+        if: matrix.platform == 'android'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          disable-animations: true
+          script: |
+            adb install "$RUNNER_TEMP/downloader.apk"
+            bun run verify:maestro:android
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: maestro-${{ matrix.platform }}
+          path: build/maestro-${{ matrix.platform }}
+          if-no-files-found: warn

@@ -1,0 +1,8 @@
+appId: app.capgo.downloader
+---
+- launchApp:
+    arguments:
+      downloaderE2E: enabled
+- extendedWaitUntil:
+    visible: Downloader ready
+    timeout: 15000

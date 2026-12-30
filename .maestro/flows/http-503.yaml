@@ -1,0 +1,7 @@
+appId: app.capgo.downloader
+---
+- runFlow: ../launch.yaml
+- tapOn: "503"
+- extendedWaitUntil:
+    visible: Passed 503
+    timeout: 20000

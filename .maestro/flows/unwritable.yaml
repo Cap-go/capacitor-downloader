@@ -1,0 +1,7 @@
+appId: app.capgo.downloader
+---
+- runFlow: ../launch.yaml
+- tapOn: "unwritable"
+- extendedWaitUntil:
+    visible: Passed unwritable
+    timeout: 20000

@@ -4,9 +4,14 @@ const chunk = Buffer.alloc(65536, 65);
 let background;
 let interruption;
 const batches = new Map();
+const memoryTransfers = new Map();
 const disconnected = new Set();
 
-export const server = createServer((req, res) => {
+export function createTestServer(sendMemoryPressure) {
+  return createServer((req, res) => handleRequest(req, res, sendMemoryPressure));
+}
+
+function handleRequest(req, res, sendMemoryPressure) {
   const [route, id] = req.url.split('?');
   console.log(req.url);
   res.setHeader('Cache-Control', 'no-store');
@@ -31,6 +36,35 @@ export const server = createServer((req, res) => {
     pair['/a'].end(chunk.subarray(32768));
     pair['/b'].end(Buffer.alloc(2 * chunk.length - 32768, 66));
     return res.end('released');
+  }
+
+  if (route === '/memory') {
+    // A previous iOS background session can reconnect after a failed flow.
+    if (!id || memoryTransfers.has(id)) return res.writeHead(409).end();
+    memoryTransfers.set(id, { response: res, signaled: false });
+    res.once('close', () => memoryTransfers.delete(id));
+    res.writeHead(200, { 'Content-Length': 2 * chunk.length });
+    res.write(chunk);
+    return;
+  }
+  if (route === '/signal' || route === '/received') {
+    const memory = memoryTransfers.get(id);
+    if (!memory || memory.response.destroyed || memory.response.writableEnded) return res.writeHead(409).end();
+    if (route === '/signal') {
+      if (memory.signaled) return res.writeHead(409).end();
+      try {
+        sendMemoryPressure();
+        memory.signaled = true;
+      } catch (error) {
+        console.error('Memory pressure command failed', error);
+        return res.writeHead(500).end();
+      }
+    } else {
+      if (!memory.signaled) return res.writeHead(409).end();
+      // Only the native memory callback lets the harness acknowledge delivery.
+      memory.response.end(Buffer.alloc(chunk.length, 66));
+    }
+    return res.end('ok');
   }
 
   if (route === '/background') {
@@ -94,4 +128,4 @@ export const server = createServer((req, res) => {
     return;
   }
   res.writeHead(400).end();
-});
+}

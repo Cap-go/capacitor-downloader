@@ -97,6 +97,24 @@ async function run(scenario) {
           : 'All files of a batch must resolve to the same Android HTTP engine'),
       'Batch validation: ' + error,
     );
+  } else if (scenario === 'memory pressure') {
+    await start(spec(id, 'memory'));
+    await inFlight;
+    const delivered = new Promise((resolve) => {
+      window.addEventListener('downloaderMemoryPressure', resolve, { once: true });
+    });
+    status.textContent = 'Waiting for memory pressure signal';
+    const signal = await CapacitorHttp.get({ url: server + '/signal?' + id });
+    check(signal.status === 200, 'Could not send memory pressure signal');
+    await delivered;
+    check(!events.length, 'Transfer ended before memory pressure callback');
+    const release = await CapacitorHttp.get({ url: server + '/received?' + id });
+    check(release.status === 200, 'Held transfer lost');
+    const result = await finished;
+    check(result.completed, result.error);
+    await verifySize(id, 'result', 131072);
+    const { data } = await Filesystem.readFile({ ...file(id), encoding: Encoding.UTF8 });
+    check(data === 'A'.repeat(65536) + 'B'.repeat(65536), 'Corrupt response after memory pressure');
   } else if (scenario === 'parallel batch') {
     const files = [spec(id, 'a', 'one'), spec(id, 'b', 'two')];
     const task = await start({
@@ -191,7 +209,7 @@ async function run(scenario) {
     check(result.completed, result.error);
     await verifySize(id, 'result', background ? 1048576 : 65536);
   }
-  if (['foreground', 'background', 'parallel batch', 'recover'].includes(scenario)) {
+  if (['foreground', 'background', 'parallel batch', 'recover', 'memory pressure'].includes(scenario)) {
     await delay(2000);
     check(events.length === 1 && events[0].completed, 'Unexpected events: ' + JSON.stringify(events));
   }
@@ -233,6 +251,7 @@ for (const name of [
   'disconnect',
   'interrupt',
   'recover',
+  'memory pressure',
 ]) {
   const button = document.createElement('button');
   button.style.minHeight = '40px';

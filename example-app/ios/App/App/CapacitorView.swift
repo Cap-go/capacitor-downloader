@@ -4,6 +4,11 @@ import Capacitor
 import WebKit
 
 private final class TestViewController: CAPBridgeViewController {
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        bridge?.triggerWindowJSEvent(eventName: "downloaderMemoryPressure")
+    }
+
     override func webViewConfiguration(for instanceConfiguration: InstanceConfiguration) -> WKWebViewConfiguration {
         let config = super.webViewConfiguration(for: instanceConfiguration)
         config.applicationNameForUserAgent = "DownloaderE2E"

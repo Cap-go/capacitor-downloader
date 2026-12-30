@@ -36,6 +36,7 @@ Find JUnit results and diagnostics under `build/maestro-<platform>/`.
 | --- | --- |
 | foreground-once | Exact file size and one completion through a two-second observation window |
 | background | Settings on iOS or Home on Android hides the app before Maestro releases the remaining response, then the same app returns with a complete file |
+| memory-pressure-signal | Hold the second half until a native memory callback, then verify all 128 KiB and one completion over two seconds |
 | parallel-batch | Check the batch generation and both running children before releasing the responses. Verify terminal progress, exact sizes, one completion and iOS DONE states with continued processing requested |
 | invalid-batch | Android rejects mixed engines. iOS rejects combining a single URL with files |
 | cancel-cleanup | Stop after positive partial progress, then verify the task and files are gone |
@@ -47,4 +48,11 @@ Find JUnit results and diagnostics under `build/maestro-<platform>/`.
 
 The kill test writes the ID to a native file and confirms the response is live before stopping the app. On Android it requires the partial response to close before relaunch. On iOS the background session can survive termination. The test checks recovery through a fresh download. It stops any surviving iOS task and removes test-owned staging files left by Android process death.
 The disconnect test exercises transport loss. It does not disable the device network.
-Neither platform provides a deterministic low-memory process kill in these CI jobs.
+
+The memory flow waits for positive download progress before signaling the foreground app.
+Android uses `adb -s "$ANDROID_SERIAL" shell am send-trim-memory app.capgo.downloader RUNNING_CRITICAL`
+and checks that exact level in `onTrimMemory`. The debug activity also logs it under `DownloaderE2E`.
+On iOS the runner uses `touch -c "$(xcrun simctl getenv "$IOS_UDID" SIMULATOR_MEMORY_WARNINGS)"`
+and waits for UIKit's `didReceiveMemoryWarning`.
+Only the native callback unlocks the app's acknowledgment. The server requires it for the same transfer before sending the remaining bytes.
+This tests signal handling while the process stays alive.

@@ -1,8 +1,8 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { server } from './server.mjs';
+import { createTestServer } from './server.mjs';
 
 const [, , platform, ...flows] = process.argv;
 const android = platform === 'android';
@@ -10,6 +10,7 @@ if (!android && platform !== 'ios') throw new Error('Expected android or ios');
 const device = android
   ? process.env.ANDROID_SERIAL || execFileSync('adb', ['get-serialno'], { encoding: 'utf8', timeout: 5000 }).trim()
   : process.env.IOS_UDID;
+const pkg = 'app.capgo.downloader';
 const port = 18765;
 const socket = 'tcp:' + port;
 
@@ -18,7 +19,6 @@ function adb(args, timeout = 5000) {
 }
 
 async function stopAndroid() {
-  const pkg = 'app.capgo.downloader';
   const deadline = performance.now() + 20000;
   const message = adb(['shell', 'am', 'force-stop', pkg]);
   if (/error|exception|failed/i.test(message)) throw new Error('force-stop failed: ' + message);
@@ -33,6 +33,25 @@ async function stopAndroid() {
   throw new Error('Activities still present after force-stop: ' + pkg);
 }
 
+function sendMemoryPressure() {
+  if (android) {
+    const message = adb(['shell', 'am', 'send-trim-memory', pkg, 'RUNNING_CRITICAL']);
+    if (/error|exception|failed/i.test(message)) throw new Error(message);
+    return;
+  }
+  // CoreSimulator exposes a separate memory warning file for each booted device.
+  const path = execFileSync('xcrun', ['simctl', 'getenv', device, 'SIMULATOR_MEMORY_WARNINGS'], {
+    encoding: 'utf8',
+    timeout: 5000,
+  }).trim();
+  if (!path.endsWith('/' + device + '/data/var/run/memory_warning_simulation') || !existsSync(path)) {
+    throw new Error('Missing simulator memory warning file for the selected device');
+  }
+  // UIKit reacts to a metadata change. Writing file contents alone is unreliable.
+  execFileSync('touch', ['-c', path], { timeout: 5000 });
+}
+
+const server = createTestServer(sendMemoryPressure);
 const output = 'build/maestro-' + platform;
 mkdirSync(output, { recursive: true });
 if (android) await stopAndroid();

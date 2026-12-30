@@ -6,7 +6,9 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -444,6 +446,72 @@ public class CapacitorDownloaderPluginCancelFilesTest {
     }
 
     @Test(timeout = 20_000)
+    public void cancelFilesLeavesQueuedDownloadThatReusedAStoppedChildId() throws Exception {
+        assertCancelFilesLeavesReusedChildId("reused-queued", 5, 4, false);
+    }
+
+    @Test(timeout = 20_000)
+    public void cancelFilesLeavesRunningDownloadThatReusedAStoppedChildId() throws Exception {
+        assertCancelFilesLeavesReusedChildId("reused-running", 2, 0, true);
+    }
+
+    @Test(timeout = 20_000)
+    public void cancelFilesRejectsNonBooleanOnlyWaitingWithoutCancellingAnything() throws Exception {
+        String batchId = "invalid-only-waiting";
+        byte[] payload = "kept".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch slotsOccupied = new CountDownLatch(2);
+        CountDownLatch releaseActive = trackLatch(new CountDownLatch(1));
+        installSlotControlledDispatcher(payload, slotsOccupied, releaseActive, ConcurrentHashMap.newKeySet());
+
+        String[] destinations = registerDestinations(batchId, 2);
+        startBatch(batchId, destinations);
+        assertTrue(slotsOccupied.await(10, TimeUnit.SECONDS));
+
+        for (Object invalid : new Object[] { "true", "false", 1, JSONObject.NULL }) {
+            JSObject data = new JSObject();
+            data.put("id", batchId);
+            data.put("onlyWaiting", invalid);
+            // A real call, so that the bridge's own type handling is covered.
+            PluginCall call = spy(new PluginCall(null, "CapacitorDownloader", "callback", "cancelFiles", data));
+            doNothing().when(call).reject(any(String.class));
+            doNothing().when(call).resolve(any(JSObject.class));
+            plugin.cancelFiles(call);
+            verify(call).reject("Invalid onlyWaiting parameter");
+            verify(call, never()).resolve(any(JSObject.class));
+        }
+
+        releaseActive.countDown();
+        waitForCompletedEvent(batchId);
+        assertTrue(failedEvents.isEmpty());
+        for (String destination : destinations) {
+            assertEquals(payload.length, destinationFile(destination).length());
+        }
+    }
+
+    @Test(timeout = 20_000)
+    public void cancelFilesAcceptsAnEmptyBatchIdLikeDownloadDoes() throws Exception {
+        PluginCall unknownCall = mockCancelCall("", null, false);
+        plugin.cancelFiles(unknownCall);
+        verify(unknownCall).reject("Download not found");
+
+        byte[] payload = "empty-id".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch slotsOccupied = new CountDownLatch(2);
+        CountDownLatch releaseActive = trackLatch(new CountDownLatch(1));
+        installSlotControlledDispatcher(payload, slotsOccupied, releaseActive, ConcurrentHashMap.newKeySet());
+
+        String[] destinations = registerDestinations("empty-id-files", 2);
+        startBatch("", destinations);
+        assertTrue(slotsOccupied.await(10, TimeUnit.SECONDS));
+
+        assertEquals(Collections.singletonList(0), invokeCancelFiles("", new JSONArray(Collections.singletonList(0)), false));
+
+        releaseActive.countDown();
+        waitForCompletedEvent("");
+        assertFalse(destinationFile(destinations[0]).exists());
+        assertEquals(payload.length, destinationFile(destinations[1]).length());
+    }
+
+    @Test(timeout = 20_000)
     public void failOkHttpBatchIgnoresAlreadyCancelledFileUnderLock() throws Exception {
         String batchId = "fail-cancelled-race";
         byte[] payload = "survive".getBytes(StandardCharsets.UTF_8);
@@ -497,6 +565,67 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         PluginCall dmCall = mockCancelCall("dm-batch", null, false);
         plugin.cancelFiles(dmCall);
         verify(dmCall).reject("Cancelling individual files is only supported for OkHttp batches on Android");
+    }
+
+    /** Stops one batch file by its child id, reuses that id for a standalone download and targets the old index. */
+    private void assertCancelFilesLeavesReusedChildId(String batchId, int fileCount, int reusedIndex, boolean replacementRuns)
+        throws Exception {
+        byte[] payload = "replacement".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch batchRunning = new CountDownLatch(Math.min(4, fileCount));
+        CountDownLatch replacementRunning = new CountDownLatch(1);
+        CountDownLatch releaseAll = trackLatch(new CountDownLatch(1));
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    ("/replacement".equals(request.getPath()) ? replacementRunning : batchRunning).countDown();
+                    try {
+                        releaseAll.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new MockResponse()
+                        .setBody(new okio.Buffer().write(payload))
+                        .addHeader("Content-Length", String.valueOf(payload.length));
+                }
+            }
+        );
+
+        startBatch(batchId, registerDestinations(batchId, fileCount));
+        assertTrue(batchRunning.await(10, TimeUnit.SECONDS));
+        String childId = DownloadBatchState.fileTaskId(batchId, getBatchesMap().get(batchId).generation, reusedIndex);
+
+        PluginCall stopCall = Mockito.mock(PluginCall.class);
+        when(stopCall.getString("id")).thenReturn(childId);
+        plugin.stop(stopCall);
+        verify(stopCall).resolve(any(JSObject.class));
+
+        String replacementDestination = "files/" + batchId + "/replacement.bin";
+        PluginCall replacementCall = Mockito.mock(PluginCall.class);
+        when(replacementCall.getString("id")).thenReturn(childId);
+        when(replacementCall.getString("url")).thenReturn(server.url("/replacement").toString());
+        when(replacementCall.getString("destination")).thenReturn(replacementDestination);
+        when(replacementCall.getString("androidHttpEngine")).thenReturn("okhttp");
+        when(replacementCall.getString("notification")).thenReturn("hidden");
+        plugin.download(replacementCall);
+        verify(replacementCall, timeout(5000)).resolve(any(JSObject.class));
+        if (replacementRuns) {
+            assertTrue(replacementRunning.await(10, TimeUnit.SECONDS));
+        }
+        OkHttpDownloadExecutor.ActiveDownload replacement = okHttpDownloadExecutor.getActive(childId);
+        assertNotNull(replacement);
+        assertEquals(replacementRuns ? OkHttpDownloadExecutor.State.RUNNING : OkHttpDownloadExecutor.State.PENDING, replacement.state);
+
+        JSONArray reused = new JSONArray(Collections.singletonList(reusedIndex));
+        assertEquals(Collections.emptyList(), invokeCancelFiles(batchId, reused, true));
+        assertEquals(Collections.emptyList(), invokeCancelFiles(batchId, reused, false));
+        assertFalse(replacement.cancelled.get());
+        assertTrue(getDownloadsMap().containsKey(childId));
+
+        releaseAll.countDown();
+        waitForCompletedEvent(childId);
+        assertEquals(payload.length, destinationFile(replacementDestination).length());
+        assertTrue(failedEvents.isEmpty());
     }
 
     /**

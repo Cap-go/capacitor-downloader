@@ -48,10 +48,17 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         final long generation;
         final List<BatchFileRequest> fileRequests;
+        /** Transfer reservations of the batch, in the order of {@link #fileRequests}. */
+        final List<OkHttpDownloadExecutor.ActiveDownload> reservations;
 
-        OkHttpBatchOwnership(long generation, List<BatchFileRequest> fileRequests) {
+        OkHttpBatchOwnership(
+            long generation,
+            List<BatchFileRequest> fileRequests,
+            List<OkHttpDownloadExecutor.ActiveDownload> reservations
+        ) {
             this.generation = generation;
             this.fileRequests = fileRequests;
+            this.reservations = reservations;
         }
     }
 
@@ -694,7 +701,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
             reservations.add(reservation);
         }
 
-        okHttpBatches.put(batchId, new OkHttpBatchOwnership(batch.generation, fileRequests));
+        okHttpBatches.put(batchId, new OkHttpBatchOwnership(batch.generation, fileRequests, reservations));
         batch.committed.set(true);
         okHttpProgressNotifier.started(batchId, call.getString("title"), call.getString("description"), notification);
 
@@ -1738,7 +1745,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
     @PluginMethod
     public void cancelFiles(PluginCall call) {
         String id = call.getString("id");
-        if (id == null || id.isEmpty()) {
+        if (id == null) {
             call.reject("Download not found");
             return;
         }
@@ -1750,7 +1757,13 @@ public class CapacitorDownloaderPlugin extends Plugin {
             call.reject("Invalid fileIndexes parameter");
             return;
         }
-        boolean onlyWaiting = Boolean.TRUE.equals(call.getBoolean("onlyWaiting"));
+        boolean hasOnlyWaiting = data != null && data.has("onlyWaiting");
+        Boolean onlyWaitingValue = call.getBoolean("onlyWaiting");
+        if (hasOnlyWaiting && onlyWaitingValue == null) {
+            call.reject("Invalid onlyWaiting parameter");
+            return;
+        }
+        boolean onlyWaiting = Boolean.TRUE.equals(onlyWaitingValue);
 
         BatchFileCompletionResult completedToEmit = null;
         boolean handled = false;
@@ -1842,6 +1855,10 @@ public class CapacitorDownloaderPlugin extends Plugin {
                 continue;
             }
             String childId = DownloadBatchState.fileTaskId(batch.batchId, batch.generation, fileIndex);
+            // A child stopped by its own id frees that id, so an unrelated download may be using it by now.
+            if (okHttpDownloadExecutor.getActive(childId) != ownership.reservations.get(fileIndex)) {
+                continue;
+            }
             boolean dropped = waitingOnly
                 ? okHttpDownloadExecutor.cancelIfWaiting(childId)
                 : okHttpDownloadExecutor.cancelUnlessCommitted(childId, ownership.fileRequests.get(fileIndex).destinationFile);

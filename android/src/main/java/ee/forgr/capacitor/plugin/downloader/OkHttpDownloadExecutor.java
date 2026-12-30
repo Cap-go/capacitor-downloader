@@ -16,7 +16,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -26,6 +28,8 @@ import okhttp3.ResponseBody;
 public class OkHttpDownloadExecutor {
 
     public static final long TRACKED_DOWNLOAD_ID = -2L;
+    static final long PROGRESS_REPORT_INTERVAL_MS = 250L;
+    private static final long PROGRESS_REPORT_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(PROGRESS_REPORT_INTERVAL_MS);
     private static final int MAX_CONCURRENT_TRANSFERS = 4;
     private static final long WIFI_DISCOVERY_WAIT_MS = 1_500L;
     private static final long WIFI_DISCOVERY_POLL_MS = 50L;
@@ -64,6 +68,7 @@ public class OkHttpDownloadExecutor {
     private final Semaphore transferSlots = new Semaphore(MAX_CONCURRENT_TRANSFERS, true);
     private final Context context;
     private final ConnectivityManager connectivityManager;
+    private final LongSupplier monotonicTimeNs;
     private final Set<Network> trackedWifiNetworks = ConcurrentHashMap.newKeySet();
     private final ConnectivityManager.NetworkCallback wifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
         @Override
@@ -83,9 +88,14 @@ public class OkHttpDownloadExecutor {
     private volatile Boolean wifiNetworkCallbackSupported;
 
     public OkHttpDownloadExecutor(Context context) {
+        this(context, System::nanoTime);
+    }
+
+    OkHttpDownloadExecutor(Context context, LongSupplier monotonicTimeNs) {
         this.context = context.getApplicationContext();
         this.connectivityManager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         this.defaultClient = new OkHttpClient.Builder().followRedirects(true).followSslRedirects(false).build();
+        this.monotonicTimeNs = monotonicTimeNs != null ? monotonicTimeNs : System::nanoTime;
     }
 
     public ActiveDownload getActive(String id) {
@@ -298,6 +308,8 @@ public class OkHttpDownloadExecutor {
                             long written = 0L;
                             int read;
                             int lastReportedPercent = -1;
+                            boolean hasReportedProgress = false;
+                            long lastReportedAtNs = 0L;
                             while ((read = input.read(buffer)) != -1) {
                                 if (active.cancelled.get()) {
                                     finishCancelled(active, tempFile, id, completionListener);
@@ -310,9 +322,14 @@ public class OkHttpDownloadExecutor {
                                     active.progress = Math.min(1f, (float) written / (float) total);
                                 }
                                 int percent = (int) (active.progress * 100f);
-                                if (percent != lastReportedPercent) {
-                                    lastReportedPercent = percent;
-                                    reporter.reportProgress(id, active.progress);
+                                if (percent != lastReportedPercent && percent < 100) {
+                                    long nowNs = monotonicTimeNs.getAsLong();
+                                    if (!hasReportedProgress || nowNs - lastReportedAtNs >= PROGRESS_REPORT_INTERVAL_NS) {
+                                        lastReportedPercent = percent;
+                                        lastReportedAtNs = nowNs;
+                                        hasReportedProgress = true;
+                                        reporter.reportProgress(id, active.progress);
+                                    }
                                 }
                             }
                         }

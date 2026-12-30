@@ -740,12 +740,16 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     lengthHeader,
                     (childId, progress) ->
                         handler.post(() -> {
-                            if (!ownsBatch(batchId, batch) || batch.isFileCancelled(fileRequest.index)) {
-                                return;
+                            // cancelFiles runs on another thread: check and emit under its lock, so that no progress
+                            // event for a cancelled file follows the resolved call.
+                            synchronized (okHttpBatchHandoffLock) {
+                                if (!ownsBatch(batchId, batch) || batch.isFileCancelled(fileRequest.index)) {
+                                    return;
+                                }
+                                long[] bytes = okHttpDownloadExecutor.progressBytes(childId);
+                                notifyBatchProgress(batchId, fileRequest.index, progress, bytes[0], bytes[1]);
+                                okHttpProgressNotifier.update(batchId, batch.overallProgress());
                             }
-                            long[] bytes = okHttpDownloadExecutor.progressBytes(childId);
-                            notifyBatchProgress(batchId, fileRequest.index, progress, bytes[0], bytes[1]);
-                            okHttpProgressNotifier.update(batchId, batch.overallProgress());
                         }),
                     (childId, success, cancelled, errorMessage) ->
                         handler.post(() -> {

@@ -68,6 +68,7 @@ public class CapacitorDownloaderPluginCancelFilesTest {
     private OkHttpDownloadProgressNotifier okHttpProgressNotifier;
     private List<String> completedEvents;
     private List<String> failedEvents;
+    private List<Boolean> progressEventHeldHandoffLock;
     private List<File> createdDirs;
     private List<CountDownLatch> latchesToRelease;
 
@@ -79,6 +80,7 @@ public class CapacitorDownloaderPluginCancelFilesTest {
 
         completedEvents = Collections.synchronizedList(new ArrayList<>());
         failedEvents = Collections.synchronizedList(new ArrayList<>());
+        progressEventHeldHandoffLock = Collections.synchronizedList(new ArrayList<>());
         createdDirs = new ArrayList<>();
         latchesToRelease = Collections.synchronizedList(new ArrayList<>());
 
@@ -86,7 +88,9 @@ public class CapacitorDownloaderPluginCancelFilesTest {
             new CapacitorDownloaderPlugin() {
                 @Override
                 protected void notifyListeners(String eventName, JSObject data) {
-                    if ("downloadCompleted".equals(eventName)) {
+                    if ("downloadProgress".equals(eventName)) {
+                        progressEventHeldHandoffLock.add(holdsHandoffLock());
+                    } else if ("downloadCompleted".equals(eventName)) {
                         completedEvents.add(data.getString("id"));
                     } else if ("downloadFailed".equals(eventName)) {
                         failedEvents.add(data.getString("id") + ":" + data.getString("error"));
@@ -423,6 +427,23 @@ public class CapacitorDownloaderPluginCancelFilesTest {
     }
 
     @Test(timeout = 20_000)
+    public void batchProgressEventsAreEmittedUnderTheLockThatGuardsCancelFiles() throws Exception {
+        String batchId = "progress-lock";
+        byte[] payload = "progress".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch slotsOccupied = new CountDownLatch(2);
+        CountDownLatch releaseActive = trackLatch(new CountDownLatch(1));
+        installSlotControlledDispatcher(payload, slotsOccupied, releaseActive, ConcurrentHashMap.newKeySet());
+
+        startBatch(batchId, registerDestinations(batchId, 2));
+        releaseActive.countDown();
+        waitForCompletedEvent(batchId);
+
+        // cancelFiles marks files and resolves under this lock, so no progress event can slip out after it resolved.
+        assertFalse(progressEventHeldHandoffLock.isEmpty());
+        assertFalse("downloadProgress emitted without the handoff lock", progressEventHeldHandoffLock.contains(false));
+    }
+
+    @Test(timeout = 20_000)
     public void failOkHttpBatchIgnoresAlreadyCancelledFileUnderLock() throws Exception {
         String batchId = "fail-cancelled-race";
         byte[] payload = "survive".getBytes(StandardCharsets.UTF_8);
@@ -642,6 +663,14 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         when(call.getString("notification")).thenReturn("hidden");
         plugin.download(call);
         verify(call, timeout(5000)).resolve(any(JSObject.class));
+    }
+
+    private boolean holdsHandoffLock() {
+        try {
+            return Thread.holdsLock(getField(plugin, "okHttpBatchHandoffLock").get(plugin));
+        } catch (Exception exception) {
+            throw new AssertionError(exception);
+        }
     }
 
     private CountDownLatch trackLatch(CountDownLatch latch) {

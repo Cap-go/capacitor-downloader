@@ -459,8 +459,10 @@ export interface CapacitorDownloaderPlugin {
    * Supported on Android OkHttp batches. Rejected on iOS, Web, single downloads, and Android DownloadManager batches.
    *
    * When `onlyWaiting` is `true`, files already transferring continue to completion and only queued/waiting files are
-   * dropped, allowing a simple pause. When `onlyWaiting` is `false` (default), both waiting and in-flight targeted files
-   * are cancelled. Files that already finished stay on disk and are excluded from `cancelledIndexes`.
+   * dropped. When `onlyWaiting` is `false` (default), both waiting and in-flight targeted files are cancelled. Files that
+   * already finished stay on disk and are excluded from `cancelledIndexes`.
+   *
+   * Cancelled files cannot be resumed within the batch. To download them later, start a new download request.
    *
    * Overall batch progress recalculates across remaining non-cancelled files. If all remaining non-cancelled files have
    * completed, `downloadCompleted` fires. If every file in the batch is cancelled with none completed, the batch is

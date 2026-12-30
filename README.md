@@ -192,7 +192,7 @@ await CapacitorDownloader.download({
 
 **`stop()` on a batch:** On iOS, deletes paths recorded by `recordMovedDestination` for that batch (including files that finished before `stop()`). Batch failure alone does not remove those paths. On Android, removes active DownloadManager entries for in-flight children; completed batch files stay on disk.
 
-**`cancelFiles()` on an Android OkHttp batch:** Call `cancelFiles({ id, fileIndexes, onlyWaiting })` to drop selected files from a running OkHttp batch without stopping the rest of the batch. It resolves with `{ cancelledIndexes: number[] }` (sorted unique indexes that were actually dropped). Omit `fileIndexes` to target every file in the batch. Set `onlyWaiting: true` to leave files already transferring to finish and drop only queued/waiting files, which enables a simple pause. Files that already finished stay on disk and are excluded from `cancelledIndexes`. Rejected on iOS, Web, single downloads, and Android DownloadManager batches.
+**`cancelFiles()` on an Android OkHttp batch:** Call `cancelFiles({ id, fileIndexes, onlyWaiting })` to drop selected files from a running OkHttp batch without stopping the rest of the batch. It resolves with `{ cancelledIndexes: number[] }` (sorted unique indexes that were actually dropped). Omit `fileIndexes` to target every file in the batch. Set `onlyWaiting: true` to leave files already transferring to finish and drop only queued/waiting files. Files that already finished stay on disk and are excluded from `cancelledIndexes`. Cancelled files cannot be resumed within the batch. To download them later, start a new download request. Rejected on iOS, Web, single downloads, and Android DownloadManager batches.
 
 **Pause and resume:** iOS supports `pause()` and `resume()` on the batch id. Android rejects pause and resume for batches and single downloads (use `stop()`).
 
@@ -460,8 +460,10 @@ Cancel selected files inside a running batch download without stopping the rest 
 Supported on Android OkHttp batches. Rejected on iOS, Web, single downloads, and Android DownloadManager batches.
 
 When `onlyWaiting` is `true`, files already transferring continue to completion and only queued/waiting files are
-dropped, allowing a simple pause. When `onlyWaiting` is `false` (default), both waiting and in-flight targeted files
-are cancelled. Files that already finished stay on disk and are excluded from `cancelledIndexes`.
+dropped. When `onlyWaiting` is `false` (default), both waiting and in-flight targeted files are cancelled. Files that
+already finished stay on disk and are excluded from `cancelledIndexes`.
+
+Cancelled files cannot be resumed within the batch. To download them later, start a new download request.
 
 Overall batch progress recalculates across remaining non-cancelled files. If all remaining non-cancelled files have
 completed, `downloadCompleted` fires. If every file in the batch is cancelled with none completed, the batch is

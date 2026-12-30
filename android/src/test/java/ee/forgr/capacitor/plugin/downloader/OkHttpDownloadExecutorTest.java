@@ -1271,11 +1271,12 @@ public class OkHttpDownloadExecutorTest {
         releaseActive.countDown();
         assertTrue(activeDone.await(15, TimeUnit.SECONDS));
         assertEquals(4, activeSucceeded.get());
-        assertEquals(4, executor.availableTransferSlots());
 
         assertFalse(executor.cancelIfWaiting("wait-0"));
         workers.shutdown();
         assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+        // start() releases its slot after the completion callback, so check once every worker has returned.
+        assertEquals(4, executor.availableTransferSlots());
     }
 
     @Test(timeout = 10_000)

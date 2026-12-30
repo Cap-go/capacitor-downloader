@@ -929,6 +929,242 @@ final class DownloadSingleContinuedProcessingTests: XCTestCase {
         XCTAssertFalse(plugin.hasRegisteredTask(id: downloadId))
         XCTAssertEqual(taskTwo.completions, [false])
     }
+
+    private func makeSemaphoreContinuedCall(
+        callbackId: String,
+        downloadId: String,
+        destination: String,
+        expectCancel: Bool,
+        done: DispatchSemaphore
+    ) -> CAPPluginCall? {
+        CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "download",
+            options: [
+                "id": downloadId,
+                "url": "https://example.invalid/\(destination)",
+                "destination": destination,
+                "iosContinuedProcessing": true,
+                "title": callbackId
+            ],
+            success: { result, _ in
+                if expectCancel {
+                    XCTFail("\(callbackId) must reject")
+                } else {
+                    XCTAssertEqual(result?.data?["state"] as? String, "RUNNING")
+                }
+                done.signal()
+            },
+            error: { error in
+                if expectCancel {
+                    XCTAssertEqual(error?.message, "Download was cancelled")
+                } else {
+                    XCTFail("\(callbackId) rejected: \(error?.message ?? "unknown")")
+                }
+                done.signal()
+            }
+        )
+    }
+
+    private func makeSemaphoreStopCall(
+        callbackId: String,
+        downloadId: String,
+        done: DispatchSemaphore
+    ) -> CAPPluginCall? {
+        CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "stop",
+            options: ["id": downloadId],
+            success: { _, _ in done.signal() },
+            error: { XCTFail($0?.message ?? "\(callbackId) failed"); done.signal() }
+        )
+    }
+
+    private func runSingleStopReuseRaceRound(
+        plugin: CapacitorDownloaderPlugin,
+        downloadId: String,
+        round: Int,
+        useLaunch: Bool,
+        takeNextSubmission: () -> PendingContinuedSubmission?
+    ) {
+        let (firstDone, stopOneDone) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        let (secondDone, stopTwoDone) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        let secondSubmitted = DispatchSemaphore(value: 0)
+        let expectedDestination = "single-race-two-\(round).bin"
+        guard
+            let firstCall = makeSemaphoreContinuedCall(
+                callbackId: "race-1-\(round)", downloadId: downloadId,
+                destination: "single-race-one-\(round).bin", expectCancel: true, done: firstDone
+            ),
+            let stopOne = makeSemaphoreStopCall(callbackId: "s1-\(round)", downloadId: downloadId, done: stopOneDone),
+            let secondCall = makeSemaphoreContinuedCall(
+                callbackId: "race-2-\(round)", downloadId: downloadId,
+                destination: expectedDestination, expectCancel: false, done: secondDone
+            ),
+            let stopTwo = makeSemaphoreStopCall(callbackId: "s2-\(round)", downloadId: downloadId, done: stopTwoDone)
+        else { return XCTFail("call init failed") }
+
+        plugin.download(firstCall)
+        guard let firstSubmission = takeNextSubmission() else { return XCTFail("missing first submission") }
+        plugin.stop(stopOne)
+        XCTAssertEqual(stopOneDone.wait(timeout: .now() + 2.0), .success)
+
+        let taskOne = RecordedContinuedTask()
+        let handleOne = taskOne.handle
+        let startGate = DispatchGroup()
+        let raceQueue = DispatchQueue.global(qos: .userInitiated)
+        startGate.enter()
+        raceQueue.async {
+            startGate.wait()
+            if useLaunch { firstSubmission.launch(handleOne) } else { firstSubmission.fallback() }
+        }
+        raceQueue.async {
+            startGate.wait()
+            plugin.download(secondCall)
+            secondSubmitted.signal()
+        }
+        startGate.leave()
+
+        XCTAssertEqual(firstDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(secondSubmitted.wait(timeout: .now() + 2.0), .success)
+        guard let secondSubmission = takeNextSubmission() else { return XCTFail("missing second submission") }
+        let taskTwo = RecordedContinuedTask()
+        secondSubmission.launch(taskTwo.handle)
+        XCTAssertEqual(secondDone.wait(timeout: .now() + 2.0), .success)
+        if useLaunch { XCTAssertEqual(taskOne.completions, [false]) }
+        XCTAssertEqual(taskTwo.completions, [])
+        XCTAssertEqual(DownloadDestinationStore.shared.takeDestination(for: downloadId), expectedDestination)
+
+        plugin.stop(stopTwo)
+        XCTAssertEqual(stopTwoDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(taskTwo.completions, [false])
+    }
+
+    func testSingleDownloadStopImmediateReuseRacesAgainstLateLaunchAndFallback() {
+        let plugin = CapacitorDownloaderPlugin()
+        plugin.load()
+        plugin.skipSingleTaskResumeForTests = true
+        let submissionLock = NSLock()
+        var pendingSubmissions: [PendingContinuedSubmission] = []
+        defer { plugin.continuedProcessingForTests.testingSubmitHandler = nil }
+        plugin.continuedProcessingForTests.testingSubmitHandler = { _, generation, _, launch, fallback in
+            submissionLock.lock()
+            pendingSubmissions.append(
+                PendingContinuedSubmission(generation: generation, launch: launch, fallback: fallback)
+            )
+            submissionLock.unlock()
+        }
+        let takeNextSubmission: () -> PendingContinuedSubmission? = {
+            submissionLock.lock()
+            defer { submissionLock.unlock() }
+            return pendingSubmissions.isEmpty ? nil : pendingSubmissions.removeFirst()
+        }
+        for round in 0..<150 {
+            runSingleStopReuseRaceRound(
+                plugin: plugin,
+                downloadId: "single-cp-race-reuse",
+                round: round,
+                useLaunch: round.isMultiple(of: 2),
+                takeNextSubmission: takeNextSubmission
+            )
+        }
+    }
+}
+
+final class DownloadSingleSessionStopTests: XCTestCase {
+    override func tearDown() {
+        let flushed = expectation(description: "shared destination store flushed")
+        DownloadDestinationStore.shared.flushPersistence { flushed.fulfill() }
+        wait(for: [flushed], timeout: 2.0)
+        super.tearDown()
+    }
+
+    private func makeSingleCall(
+        callbackId: String,
+        downloadId: String,
+        network: String?,
+        done: XCTestExpectation
+    ) -> CAPPluginCall? {
+        var options: [String: Any] = [
+            "id": downloadId,
+            "url": "https://example.invalid/\(downloadId).bin",
+            "destination": "\(downloadId).bin"
+        ]
+        if let network { options["network"] = network }
+        return CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "download",
+            options: options,
+            success: { _, _ in done.fulfill() },
+            error: { XCTFail($0?.message ?? "\(callbackId) failed") }
+        )
+    }
+
+    private func makeStopCall(callbackId: String, downloadId: String, done: XCTestExpectation) -> CAPPluginCall? {
+        CAPPluginCall(
+            callbackId: callbackId,
+            methodName: "stop",
+            options: ["id": downloadId],
+            success: { _, _ in done.fulfill() },
+            error: { XCTFail($0?.message ?? "\(callbackId) failed") }
+        )
+    }
+
+    private func cleanPersistedGenerations(taskId: Int) {
+        DownloadTaskGenerationStore.shared.removeGeneration(
+            forSessionIdentifier: DownloadSessionIdentifiers.main,
+            taskIdentifier: taskId
+        )
+        DownloadTaskGenerationStore.shared.removeGeneration(
+            forSessionIdentifier: DownloadSessionIdentifiers.wifiOnly,
+            taskIdentifier: taskId
+        )
+    }
+
+    func testStopWifiOnlyDownloadClearsOwnGenerationAndPreservesMainSessionTaskWithSameId() {
+        let plugin = CapacitorDownloaderPlugin()
+        plugin.load()
+        plugin.skipSingleTaskResumeForTests = true
+        let wifiId = "wifi-same-task-id-\(UUID().uuidString)"
+        let wifiPrefix = "\(DownloadSessionIdentifiers.wifiOnly)\(DownloadTaskGenerationKey.separator)"
+        let existingWifiKeys = plugin.registeredTaskGenerationKeysForTests().filter { $0.hasPrefix(wifiPrefix) }
+
+        let (wifiUp, wifiStopped) = (expectation(description: "wifi"), expectation(description: "stopWifi"))
+        guard
+            let wifiCall = makeSingleCall(callbackId: "w-dl", downloadId: wifiId, network: "wifi-only", done: wifiUp),
+            let stopWifi = makeStopCall(callbackId: "w-stop", downloadId: wifiId, done: wifiStopped)
+        else { return XCTFail("failed to create CAPPluginCall") }
+
+        plugin.download(wifiCall)
+        wait(for: [wifiUp], timeout: 2.0)
+
+        let newWifiKeys = plugin.registeredTaskGenerationKeysForTests()
+            .filter { $0.hasPrefix(wifiPrefix) }
+            .subtracting(existingWifiKeys)
+        guard
+            let wifiKey = newWifiKeys.first,
+            let taskId = Int(wifiKey.dropFirst(wifiPrefix.count))
+        else { return XCTFail("missing wifi-only task generation key") }
+
+        let mainKey = DownloadTaskGenerationKey.storageKey(
+            sessionIdentifier: DownloadSessionIdentifiers.main, taskIdentifier: taskId
+        )
+        defer { cleanPersistedGenerations(taskId: taskId) }
+
+        plugin.testing_setTaskGeneration(
+            42, sessionIdentifier: DownloadSessionIdentifiers.main, taskIdentifier: taskId
+        )
+        XCTAssertNotNil(DownloadTaskGenerationStore.shared.allGenerations()[wifiKey])
+        XCTAssertEqual(DownloadTaskGenerationStore.shared.allGenerations()[mainKey], 42)
+        XCTAssertTrue(plugin.registeredTaskGenerationKeysForTests().contains(mainKey))
+
+        plugin.stop(stopWifi)
+        wait(for: [wifiStopped], timeout: 2.0)
+        XCTAssertFalse(plugin.registeredTaskGenerationKeysForTests().contains(wifiKey))
+        XCTAssertNil(DownloadTaskGenerationStore.shared.allGenerations()[wifiKey])
+        XCTAssertTrue(plugin.registeredTaskGenerationKeysForTests().contains(mainKey))
+        XCTAssertEqual(DownloadTaskGenerationStore.shared.allGenerations()[mainKey], 42)
+    }
 }
 
 final class DownloadBatchProgressTests: XCTestCase {

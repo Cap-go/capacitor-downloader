@@ -22,6 +22,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     ]
 
     private var tasks: [String: URLSessionDownloadTask] = [:]
+    private var taskSessionIdentifiers: [String: String] = [:]
     private var downloadGenerations: [String: UInt64] = [:]
     private var taskGenerations: [String: UInt64] = [:]
     private let tasksLock = NSLock()
@@ -64,11 +65,23 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
-    private func sessionAssumedForStoredTask(downloadId: String) -> URLSession {
+    private func sessionIdentifier(for session: URLSession) -> String {
+        session.configuration.identifier ?? DownloadSessionIdentifiers.foregroundCapable
+    }
+
+    private func sessionIdentifierForStoredTask(downloadId: String) -> String {
+        tasksLock.lock()
+        let stored = taskSessionIdentifiers[downloadId]
+        tasksLock.unlock()
+        if let stored {
+            return stored
+        }
         foregroundSessionLock.lock()
         let useForeground = foregroundSessionDownloadIds.contains(downloadId)
         foregroundSessionLock.unlock()
-        return downloadSession(allowsCellularAccess: true, preferForegroundCapable: useForeground)
+        return useForeground
+            ? DownloadSessionIdentifiers.foregroundCapable
+            : DownloadSessionIdentifiers.main
     }
 
     public override func load() {
@@ -82,23 +95,27 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             DownloadSessionIdentifiers.main,
             DownloadSessionIdentifiers.wifiOnly
         ]
-        continuedProcessing.onDownloadExpired = { [weak self] downloadId, generation in
-            self?.cancelDownloadFromContinuedProcessingExpiry(downloadId, generation: generation)
+        continuedProcessing.onDownloadExpired = { [weak self] downloadId, generation, isBatch in
+            self?.cancelDownloadFromContinuedProcessingExpiry(
+                downloadId,
+                generation: generation,
+                isBatch: isBatch
+            )
         }
-        let finishLoad: ([URLSessionTask]) -> Void = { [weak self] tasks in
+        let finishLoad: ([(sessionIdentifier: String, task: URLSessionTask)]) -> Void = { [weak self] entries in
             guard let self else {
                 return
             }
-            self.rehydrateBackgroundDownloadTasks(tasks)
+            self.rehydrateBackgroundDownloadTasks(entries)
             let activeIds = self.singleDownloadIds()
-                .union(Set(tasks.compactMap { ($0 as? URLSessionDownloadTask)?.taskDescription }))
+                .union(Set(entries.compactMap { ($0.task as? URLSessionDownloadTask)?.taskDescription }))
             DownloadLengthHeaderStore.shared.sweepStaleEntries(keeping: activeIds)
             self.registerDownloadDelegateIfGenerationsRestored()
         }
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             let semaphore = DispatchSemaphore(value: 0)
-            DownloadBackgroundSessionManager.shared.rehydrateTasks { tasks in
-                finishLoad(tasks)
+            DownloadBackgroundSessionManager.shared.rehydrateTasksWithSessions { entries in
+                finishLoad(entries)
                 semaphore.signal()
             }
             _ = semaphore.wait(timeout: .now() + 5)
@@ -106,12 +123,16 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 registerDownloadDelegateIfGenerationsRestored()
             }
         } else {
-            DownloadBackgroundSessionManager.shared.rehydrateTasks(completion: finishLoad)
+            DownloadBackgroundSessionManager.shared.rehydrateTasksWithSessions(completion: finishLoad)
         }
     }
 
-    private func cancelDownloadFromContinuedProcessingExpiry(_ downloadId: String, generation: UInt64? = nil) {
-        if let generation {
+    private func cancelDownloadFromContinuedProcessingExpiry(
+        _ downloadId: String,
+        generation: UInt64? = nil,
+        isBatch: Bool = false
+    ) {
+        if isBatch, let generation {
             failBatch(
                 batchId: downloadId,
                 generation: generation,
@@ -120,7 +141,8 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             )
             return
         }
-        if batchCoordinator.isBatch(batchId: downloadId),
+        if !isBatch, generation == nil,
+           batchCoordinator.isBatch(batchId: downloadId),
            let batchGeneration = batchCoordinator.generation(for: downloadId) {
             failBatch(
                 batchId: downloadId,
@@ -131,29 +153,36 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         tasksLock.lock()
+        if let generation, downloadGenerations[downloadId] != generation {
+            tasksLock.unlock()
+            return
+        }
         let hasPendingForegroundRetry = pendingRetryWorkItems[downloadId] != nil
         tasksLock.unlock()
         guard let task = getTask(for: downloadId) else {
             if hasPendingForegroundRetry {
-                clearRetryBudget(for: downloadId)
-                foregroundSessionLock.lock()
-                foregroundSessionDownloadIds.remove(downloadId)
-                foregroundSessionLock.unlock()
-                DownloadDestinationStore.shared.removeDestination(for: downloadId)
-                if let generation = self.generation(for: downloadId) {
-                    DownloadCompletedNotificationStore.shared.removeText(for: downloadId, generation: generation)
-                    presentFailedDownloadNotificationIfStored(downloadId: downloadId, generation: generation)
-                }
-                notifyListeners("downloadFailed", data: ["id": downloadId, "error": "Continued processing task expired"])
+                finishExpiredSingleDownload(downloadId: downloadId, generation: generation)
             }
             return
         }
+        let sessionIdentifier = sessionIdentifierForStoredTask(downloadId: downloadId)
         task.cancel()
-        removeTask(for: downloadId, completing: task, in: sessionAssumedForStoredTask(downloadId: downloadId))
+        removeTask(for: downloadId, completing: task, inSessionIdentifier: sessionIdentifier)
+        clearTaskGeneration(for: task, inSessionIdentifier: sessionIdentifier)
+        finishExpiredSingleDownload(downloadId: downloadId, generation: generation)
+    }
+
+    private func finishExpiredSingleDownload(downloadId: String, generation: UInt64?) {
         DownloadDestinationStore.shared.removeDestination(for: downloadId)
-        if let generation = self.generation(for: downloadId) {
-            DownloadCompletedNotificationStore.shared.removeText(for: downloadId, generation: generation)
-            presentFailedDownloadNotificationIfStored(downloadId: downloadId, generation: generation)
+        if let effectiveGeneration = generation ?? self.generation(for: downloadId) {
+            DownloadCompletedNotificationStore.shared.removeText(
+                for: downloadId,
+                generation: effectiveGeneration
+            )
+            presentFailedDownloadNotificationIfStored(
+                downloadId: downloadId,
+                generation: effectiveGeneration
+            )
         }
         clearRetryBudget(for: downloadId)
         foregroundSessionLock.lock()
@@ -173,14 +202,30 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func rehydrateBackgroundDownloadTasks(_ entries: [(sessionIdentifier: String, task: URLSessionTask)]) {
+        for entry in entries {
+            guard let downloadTask = entry.task as? URLSessionDownloadTask,
+                  let id = downloadTask.taskDescription,
+                  !id.isEmpty else {
+                continue
+            }
+            setTask(downloadTask, for: id, sessionIdentifier: entry.sessionIdentifier)
+        }
+    }
+
     internal func hasRegisteredTask(id: String) -> Bool {
         getTask(for: id) != nil
     }
 
-    private func setTask(_ task: URLSessionDownloadTask, for id: String) {
+    private func setTask(_ task: URLSessionDownloadTask, for id: String, sessionIdentifier: String? = nil) {
         tasksLock.lock()
         defer { tasksLock.unlock() }
         tasks[id] = task
+        if let sessionIdentifier {
+            taskSessionIdentifiers[id] = sessionIdentifier
+        } else {
+            taskSessionIdentifiers.removeValue(forKey: id)
+        }
         if let pendingTask = pendingPersistenceStarts[id], pendingTask !== task {
             pendingPersistenceStarts.removeValue(forKey: id)
             pendingPersistencePausedIds.remove(id)
@@ -194,16 +239,29 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func removeTask(for id: String, completing task: URLSessionDownloadTask, in session: URLSession) {
+        removeTask(for: id, completing: task, inSessionIdentifier: sessionIdentifier(for: session))
+    }
+
+    private func removeTask(
+        for id: String,
+        completing task: URLSessionDownloadTask,
+        inSessionIdentifier sessionIdentifier: String
+    ) {
         tasksLock.lock()
         defer { tasksLock.unlock() }
         if tasks[id] === task {
             tasks.removeValue(forKey: id)
+            taskSessionIdentifiers.removeValue(forKey: id)
         }
         if pendingPersistenceStarts[id] === task {
             pendingPersistenceStarts.removeValue(forKey: id)
             pendingPersistencePausedIds.remove(id)
         }
-        taskGenerations.removeValue(forKey: DownloadTaskGenerationKey.storageKey(session: session, task: task))
+        let key = DownloadTaskGenerationKey.storageKey(
+            sessionIdentifier: sessionIdentifier,
+            taskIdentifier: task.taskIdentifier
+        )
+        taskGenerations.removeValue(forKey: key)
         DownloadLengthHeaderStore.shared.clear(for: id)
     }
 
@@ -262,11 +320,21 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func clearTaskGeneration(for task: URLSessionTask, in session: URLSession) {
+        clearTaskGeneration(for: task, inSessionIdentifier: sessionIdentifier(for: session))
+    }
+
+    private func clearTaskGeneration(for task: URLSessionTask, inSessionIdentifier sessionIdentifier: String) {
         tasksLock.lock()
         defer { tasksLock.unlock() }
-        let key = DownloadTaskGenerationKey.storageKey(session: session, task: task)
+        let key = DownloadTaskGenerationKey.storageKey(
+            sessionIdentifier: sessionIdentifier,
+            taskIdentifier: task.taskIdentifier
+        )
         taskGenerations.removeValue(forKey: key)
-        DownloadTaskGenerationStore.shared.removeGeneration(forTask: task, in: session)
+        DownloadTaskGenerationStore.shared.removeGeneration(
+            forSessionIdentifier: sessionIdentifier,
+            taskIdentifier: task.taskIdentifier
+        )
     }
 
     private func setRetryBudget(for downloadId: String, retries: Int) {
@@ -341,6 +409,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
         tasks[downloadId] = retryTask
+        taskSessionIdentifiers[downloadId] = sessionIdentifier(for: session)
         if let generation {
             let key = DownloadTaskGenerationKey.storageKey(session: session, task: retryTask)
             taskGenerations[key] = generation
@@ -437,6 +506,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
         tasks[downloadId] = retryTask
+        taskSessionIdentifiers[downloadId] = sessionIdentifier(for: session)
         if let generation {
             let key = DownloadTaskGenerationKey.storageKey(session: session, task: retryTask)
             taskGenerations[key] = generation
@@ -624,7 +694,12 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        continuedProcessing.beginIfPossible(downloadId: id, request: continuedRequest) { [weak self] useForeground in
+        continuedProcessing.beginIfPossible(
+            downloadId: id,
+            generation: generation,
+            isBatch: false,
+            request: continuedRequest
+        ) { [weak self] useForeground in
             guard let self else {
                 DownloadDestinationStore.shared.removeDestination(for: id)
                 call.reject("Download plugin was deallocated before the download could start")
@@ -756,6 +831,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         pendingSingleStartGenerations.removeValue(forKey: id)
         pendingDownloadStarts.remove(id)
         tasks[id] = task
+        taskSessionIdentifiers[id] = sessionIdentifier(for: session)
         pendingPersistenceStarts[id] = task
         pendingPersistencePausedIds.remove(id)
         cancelPendingRetryWorkLocked(for: id)
@@ -788,7 +864,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         finishContinuedProcessing: Bool
     ) {
         if finishContinuedProcessing {
-            markContinuedProcessingFinished(downloadId: id, success: false)
+            markContinuedProcessingFinished(downloadId: id, generation: generation, success: false)
         }
         DownloadDestinationStore.shared.removeDestination(for: id)
         clearRetryBudget(for: id)
@@ -803,26 +879,16 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         generation: UInt64,
         finishContinuedProcessing: Bool
     ) {
-        tasksLock.lock()
-        let shouldClean = downloadGenerations[id] == generation
-            && tasks[id] == nil
-            && !batchCoordinator.isBatch(batchId: id)
-            && pendingDownloadStarts.insert(id).inserted
-        if shouldClean {
-            DownloadLengthHeaderStore.shared.clear(for: id)
+        if finishContinuedProcessing {
+            continuedProcessing.finish(
+                downloadId: id,
+                generation: generation,
+                isBatch: false,
+                success: false
+            )
         }
-        tasksLock.unlock()
-        guard shouldClean else {
-            return
-        }
-        cleanUpSingleDownloadResources(
-            id: id,
-            generation: generation,
-            finishContinuedProcessing: finishContinuedProcessing
-        )
-        tasksLock.lock()
-        pendingDownloadStarts.remove(id)
-        tasksLock.unlock()
+        DownloadCompletedNotificationStore.shared.removeText(for: id, generation: generation)
+        DownloadFailedNotificationStore.shared.removeText(for: id, generation: generation)
     }
 
     /// The continued processing task to run the download in: `title` and `description` with `iosContinuedProcessing`.
@@ -853,8 +919,8 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         return trimmed?.isEmpty == false ? trimmed : nil
     }
 
-    private func markContinuedProcessingFinished(downloadId: String, success: Bool) {
-        continuedProcessing.finish(downloadId: downloadId, success: success)
+    private func markContinuedProcessingFinished(downloadId: String, generation: UInt64? = nil, success: Bool) {
+        continuedProcessing.finish(downloadId: downloadId, generation: generation, isBatch: false, success: success)
         foregroundSessionLock.lock()
         foregroundSessionDownloadIds.remove(downloadId)
         foregroundSessionLock.unlock()
@@ -933,6 +999,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         continuedProcessing.beginIfPossible(
             downloadId: batchId,
             generation: generation,
+            isBatch: true,
             request: continuedRequest
         ) { [weak self] useForeground in
             guard let self else {
@@ -944,7 +1011,12 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.pendingDownloadStarts.subtract(childIds)
                 self.tasksLock.unlock()
                 if continuedRequest != nil {
-                    self.continuedProcessing.finish(downloadId: batchId, generation: generation, success: false)
+                    self.continuedProcessing.finish(
+                        downloadId: batchId,
+                        generation: generation,
+                        isBatch: true,
+                        success: false
+                    )
                     self.foregroundSessionLock.lock()
                     self.foregroundSessionDownloadIds.remove(batchId)
                     self.foregroundSessionLock.unlock()
@@ -953,6 +1025,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             let batchSession = self.downloadSession(allowsCellularAccess: !wifiOnly, preferForegroundCapable: useForeground)
+            let batchSessionIdentifier = self.sessionIdentifier(for: batchSession)
             var stagedTasks: [(taskId: String, task: URLSessionDownloadTask)] = []
             var childRegistrations: [(taskId: String, fileIndex: Int)] = []
 
@@ -1001,6 +1074,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.pendingDownloadStarts.subtract(childIds)
                     for staged in stagedTasks {
                         self.tasks[staged.taskId] = staged.task
+                        self.taskSessionIdentifiers[staged.taskId] = batchSessionIdentifier
                     }
                     if !self.skipBatchTaskResumeForTests, !startup.paused {
                         stagedTasks.forEach { $0.task.resume() }
@@ -1051,7 +1125,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Ends the continued processing task of a batch and forgets which of its transfers ran in the in-process session,
     /// by their id prefix since a batch that succeeded has already unregistered them.
     private func markBatchContinuedProcessingFinished(batchId: String, generation: UInt64, success: Bool) {
-        continuedProcessing.finish(downloadId: batchId, generation: generation, success: success)
+        continuedProcessing.finish(downloadId: batchId, generation: generation, isBatch: true, success: success)
         let childIdPrefix = batchCoordinator.fileTaskId(batchId: batchId, generation: generation, fileIndex: 0).dropLast()
         foregroundSessionLock.lock()
         foregroundSessionDownloadIds.remove(batchId)
@@ -1066,8 +1140,9 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
     private func cancelBatchTasks(taskIds: [String]) {
         for taskId in taskIds {
             if let task = getTask(for: taskId) {
+                let sessionIdentifier = sessionIdentifierForStoredTask(downloadId: taskId)
                 task.cancel()
-                removeTask(for: taskId, completing: task, in: sessionAssumedForStoredTask(downloadId: taskId))
+                removeTask(for: taskId, completing: task, inSessionIdentifier: sessionIdentifier)
             }
             DownloadDestinationStore.shared.removeDestination(for: taskId)
             clearRetryBudget(for: taskId)
@@ -1200,7 +1275,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         destination: String
     ) {
         DownloadDestinationStore.shared.setDestination(destination, for: downloadId)
-        setTask(task, for: downloadId)
+        setTask(task, for: downloadId, sessionIdentifier: sessionIdentifier(for: session))
         setTaskGeneration(generation, for: task, in: session)
     }
 
@@ -1208,6 +1283,25 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         tasksLock.lock()
         defer { tasksLock.unlock() }
         return Set(taskGenerations.keys)
+    }
+
+    internal func testing_setTaskGeneration(
+        _ generation: UInt64,
+        sessionIdentifier: String,
+        taskIdentifier: Int
+    ) {
+        let key = DownloadTaskGenerationKey.storageKey(
+            sessionIdentifier: sessionIdentifier,
+            taskIdentifier: taskIdentifier
+        )
+        tasksLock.lock()
+        taskGenerations[key] = generation
+        tasksLock.unlock()
+        DownloadTaskGenerationStore.shared.setGeneration(
+            generation,
+            forSessionIdentifier: sessionIdentifier,
+            taskIdentifier: taskIdentifier
+        )
     }
 
     private func downloadFailedEventData(
@@ -1289,6 +1383,10 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             let useForeground = foregroundSessionDownloadIds.contains(id)
             foregroundSessionLock.unlock()
             let generation = downloadGenerations[id]
+            let fallbackSessionIdentifier = useForeground
+                ? DownloadSessionIdentifiers.foregroundCapable
+                : DownloadSessionIdentifiers.main
+            let sessionIdentifier = taskSessionIdentifiers.removeValue(forKey: id) ?? fallbackSessionIdentifier
             tasks.removeValue(forKey: id)
             if pendingPersistenceStarts[id] === task {
                 pendingPersistenceStarts.removeValue(forKey: id)
@@ -1298,8 +1396,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             DownloadLengthHeaderStore.shared.clear(for: id)
             tasksLock.unlock()
 
-            let session = downloadSession(allowsCellularAccess: true, preferForegroundCapable: useForeground)
-            clearTaskGeneration(for: task, in: session)
+            clearTaskGeneration(for: task, inSessionIdentifier: sessionIdentifier)
             cleanUpSingleDownloadResources(
                 id: id,
                 generation: generation,
@@ -1488,6 +1585,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
         tasks[downloadId] = retryTask
+        taskSessionIdentifiers[downloadId] = sessionIdentifier(for: session)
         if let generation {
             let key = DownloadTaskGenerationKey.storageKey(session: session, task: retryTask)
             taskGenerations[key] = generation
@@ -1524,7 +1622,11 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadId: String,
         generation: UInt64? = nil
     ) {
-        cancelDownloadFromContinuedProcessingExpiry(downloadId, generation: generation)
+        cancelDownloadFromContinuedProcessingExpiry(
+            downloadId,
+            generation: generation,
+            isBatch: generation != nil
+        )
     }
 }
 
@@ -1560,7 +1662,7 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
                 }
                 notifyListeners("downloadFailed", data: ["id": id, "error": "Unable to resolve destination"])
                 clearRetryBudget(for: id)
-                markContinuedProcessingFinished(downloadId: id, success: false)
+                markContinuedProcessingFinished(downloadId: id, generation: generation, success: false)
             }
             removeTask(for: id, completing: downloadTask, in: session)
             batchCoordinator.unregisterChildTask(id)
@@ -1589,7 +1691,7 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
                     data: ["id": id, "error": "HTTP \(httpResponse.statusCode)"]
                 )
                 clearRetryBudget(for: id)
-                markContinuedProcessingFinished(downloadId: id, success: false)
+                markContinuedProcessingFinished(downloadId: id, generation: generation, success: false)
             }
             return
         }
@@ -1634,6 +1736,7 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
                     continuedProcessing.reportProgress(
                         downloadId: batchParts.batchId,
                         generation: batchParts.generation,
+                        isBatch: true,
                         fraction: Double(overall)
                     )
                     notifyListeners(
@@ -1661,7 +1764,7 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
                     DownloadCompletedNotificationPresenter.presentIfAllowed(downloadId: id, body: completionText)
                 }
                 DownloadFailedNotificationStore.shared.removeText(for: id, generation: generation)
-                markContinuedProcessingFinished(downloadId: id, success: true)
+                markContinuedProcessingFinished(downloadId: id, generation: generation, success: true)
             }
             clearRetryBudget(for: id)
         } catch {
@@ -1683,7 +1786,7 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
                     data: downloadFailedEventData(id: id, message: error.localizedDescription, underlying: error)
                 )
                 clearRetryBudget(for: id)
-                markContinuedProcessingFinished(downloadId: id, success: false)
+                markContinuedProcessingFinished(downloadId: id, generation: generation, success: false)
             }
         }
 
@@ -1742,7 +1845,7 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
                     "downloadFailed",
                     data: downloadFailedEventData(id: id, message: error.localizedDescription, underlying: error)
                 )
-                markContinuedProcessingFinished(downloadId: id, success: false)
+                markContinuedProcessingFinished(downloadId: id, generation: generation, success: false)
             }
         } else {
             removeTask(for: id, completing: downloadTask, in: session)
@@ -1767,6 +1870,9 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
         }
         tasksLock.lock()
         let isCurrentTask = tasks[id] === downloadTask
+        let singleGeneration = isCurrentTask
+            ? taskGenerations[DownloadTaskGenerationKey.storageKey(session: session, task: downloadTask)]
+            : nil
         tasksLock.unlock()
         if isCurrentTask {
             captureExpectedTotalFromResponseIfNeeded(downloadId: id, downloadTask: downloadTask)
@@ -1792,6 +1898,7 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
             continuedProcessing.reportProgress(
                 downloadId: batchParts.batchId,
                 generation: batchParts.generation,
+                isBatch: true,
                 fraction: Double(batchProgress.overall)
             )
             notifyListeners(
@@ -1808,7 +1915,12 @@ extension CapacitorDownloaderPlugin: URLSessionDownloadDelegate {
             return
         }
 
-        continuedProcessing.reportProgress(downloadId: id, fraction: Double(progress))
+        continuedProcessing.reportProgress(
+            downloadId: id,
+            generation: singleGeneration,
+            isBatch: false,
+            fraction: Double(progress)
+        )
         notifyListeners(
             "downloadProgress",
             data: [

@@ -38,6 +38,7 @@ final class DownloadContinuedProcessingCoordinator {
     struct TaskKey: Hashable {
         let downloadId: String
         let generation: UInt64?
+        let isBatch: Bool
     }
 
     struct Request {
@@ -61,7 +62,7 @@ final class DownloadContinuedProcessingCoordinator {
     private let lock = NSLock()
     private var activeSubmissions: [TaskKey: Submission] = [:]
 
-    var onDownloadExpired: ((String, UInt64?) -> Void)?
+    var onDownloadExpired: ((String, UInt64?, Bool) -> Void)?
     internal var testingSubmitHandler: TestingSubmitHandler?
 
     func beginIfPossible(
@@ -69,12 +70,13 @@ final class DownloadContinuedProcessingCoordinator {
         request: Request?,
         onReady: @escaping (_ useForegroundCapableSession: Bool) -> Void
     ) {
-        beginIfPossible(downloadId: downloadId, generation: nil, request: request, onReady: onReady)
+        beginIfPossible(downloadId: downloadId, generation: nil, isBatch: false, request: request, onReady: onReady)
     }
 
     func beginIfPossible(
         downloadId: String,
         generation: UInt64?,
+        isBatch: Bool = false,
         request: Request?,
         onReady: @escaping (_ useForegroundCapableSession: Bool) -> Void
     ) {
@@ -83,7 +85,7 @@ final class DownloadContinuedProcessingCoordinator {
             return
         }
 
-        let key = TaskKey(downloadId: downloadId, generation: generation)
+        let key = TaskKey(downloadId: downloadId, generation: generation, isBatch: isBatch)
         if let testingSubmitHandler = testingSubmitHandler {
             let submission = registerSubmission(for: key)
             let completeOnce = makeCompleteOnce(onReady)
@@ -117,11 +119,11 @@ final class DownloadContinuedProcessingCoordinator {
     }
 
     func reportProgress(downloadId: String, fraction: Double) {
-        reportProgress(downloadId: downloadId, generation: nil, fraction: fraction)
+        reportProgress(downloadId: downloadId, generation: nil, isBatch: false, fraction: fraction)
     }
 
-    func reportProgress(downloadId: String, generation: UInt64?, fraction: Double) {
-        let key = TaskKey(downloadId: downloadId, generation: generation)
+    func reportProgress(downloadId: String, generation: UInt64?, isBatch: Bool = false, fraction: Double) {
+        let key = TaskKey(downloadId: downloadId, generation: generation, isBatch: isBatch)
         lock.lock()
         let handle = activeSubmissions[key]?.handle
         lock.unlock()
@@ -129,11 +131,11 @@ final class DownloadContinuedProcessingCoordinator {
     }
 
     func finish(downloadId: String, success: Bool) {
-        finish(downloadId: downloadId, generation: nil, success: success)
+        finish(downloadId: downloadId, generation: nil, isBatch: false, success: success)
     }
 
-    func finish(downloadId: String, generation: UInt64?, success: Bool) {
-        let key = TaskKey(downloadId: downloadId, generation: generation)
+    func finish(downloadId: String, generation: UInt64?, isBatch: Bool = false, success: Bool) {
+        let key = TaskKey(downloadId: downloadId, generation: generation, isBatch: isBatch)
         lock.lock()
         let submission = activeSubmissions.removeValue(forKey: key)
         var handle: DownloadContinuedProcessingTaskHandle?
@@ -147,10 +149,14 @@ final class DownloadContinuedProcessingCoordinator {
     }
 
     internal func hasActiveSubmissionForTests(downloadId: String, generation: UInt64? = nil) -> Bool {
-        let key = TaskKey(downloadId: downloadId, generation: generation)
         lock.lock()
         defer { lock.unlock() }
-        return activeSubmissions[key] != nil
+        if let generation {
+            return activeSubmissions.keys.contains {
+                $0.downloadId == downloadId && $0.generation == generation
+            }
+        }
+        return activeSubmissions.keys.contains { $0.downloadId == downloadId }
     }
 
     private func makeCompleteOnce(
@@ -222,7 +228,7 @@ final class DownloadContinuedProcessingCoordinator {
     private func handleExpiration(
         key: TaskKey,
         submission: Submission,
-        onExpired: ((String, UInt64?) -> Void)?
+        onExpired: ((String, UInt64?, Bool) -> Void)?
     ) {
         lock.lock()
         guard submission.finishedSuccess == nil else {
@@ -236,7 +242,7 @@ final class DownloadContinuedProcessingCoordinator {
         let handle = submission.handle
         submission.handle = nil
         lock.unlock()
-        onExpired?(key.downloadId, key.generation)
+        onExpired?(key.downloadId, key.generation, key.isBatch)
         handle?.complete(success: false)
     }
 }

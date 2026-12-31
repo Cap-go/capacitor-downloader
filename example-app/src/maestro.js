@@ -269,3 +269,6 @@ for (const name of [
   };
   panel.append(button);
 }
+
+// Signal only after the debug panel has mounted. Maestro still taps the actual scenario button.
+requestAnimationFrame(() => CapacitorHttp.get({ url: server + '/ready' }));

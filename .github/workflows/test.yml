@@ -128,17 +128,9 @@ jobs:
         id: verify_code
         run: bun run verify:web
 
-  maestro_e2e:
-    name: Maestro E2E (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: android
-            os: ubuntu-latest
-          - platform: ios
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+  maestro_android:
+    name: Maestro E2E (android)
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       MAESTRO_CLI_NO_ANALYTICS: '1'
@@ -152,8 +144,9 @@ jobs:
         with:
           distribution: zulu
           java-version: '21'
-          cache: ${{ matrix.platform == 'android' && 'gradle' || '' }}
-      - name: Install Maestro
+          cache: gradle
+      - &install-maestro
+        name: Install Maestro
         shell: bash
         run: |
           set -euo pipefail
@@ -162,26 +155,14 @@ jobs:
           echo "aea22ce67ab6718997ec990c58652ede0c2be8f10ac4799039ca3dce3390d634  maestro.zip" | shasum -a 256 -c -
           unzip -q maestro.zip
           echo "$RUNNER_TEMP/maestro/bin" >> "$GITHUB_PATH"
-      - name: Boot an available iPhone
-        if: matrix.platform == 'ios'
-        run: |
-          set -euo pipefail
-          udid=$(xcrun simctl list devices available -j | jq -er 'first(.devices[][] | select(.name | startswith("iPhone")) | .udid)')
-          echo "IOS_UDID=$udid" >> "$GITHUB_ENV"
-          xcrun simctl boot "$udid"
       - name: Build debug example
-        run: bash scripts/maestro/prepare.sh "${{ matrix.platform }}"
-      - name: Test on iOS
-        if: matrix.platform == 'ios'
-        run: bun run verify:maestro:ios
+        run: bash scripts/maestro/prepare.sh android
       - name: Enable KVM
-        if: matrix.platform == 'android'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Test on Android
-        if: matrix.platform == 'android'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -193,6 +174,78 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: maestro-${{ matrix.platform }}
-          path: build/maestro-${{ matrix.platform }}
+          name: maestro-android
+          path: build/maestro-android
+          if-no-files-found: warn
+
+  maestro_ios_build:
+    name: Build Maestro simulator app
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            build/maestro-derived
+          key: ${{ runner.os }}-maestro-ios-${{ hashFiles('Package.swift', 'Package.resolved', 'example-app/bun.lock', 'example-app/ios/App/CapApp-SPM/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-maestro-ios-
+      - name: Build once without a running simulator
+        run: bash scripts/maestro/prepare.sh ios
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maestro-ios-app
+          path: ${{ runner.temp }}/maestro-ios.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  maestro_ios:
+    name: Maestro E2E (ios ${{ matrix.shard }}/2)
+    needs: maestro_ios_build
+    runs-on: macos-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      MAESTRO_CLI_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '21'
+      - *install-maestro
+      - uses: actions/download-artifact@v5
+        with:
+          name: maestro-ios-app
+          path: ${{ runner.temp }}
+      - name: Install and test the simulator app
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xf "$RUNNER_TEMP/maestro-ios.tar" -C "$RUNNER_TEMP"
+          IOS_UDID=$(xcrun simctl list devices available -j | jq -er 'first(.devices[][] | select(.name | startswith("iPhone")) | .udid)')
+          export IOS_UDID
+          xcrun simctl bootstatus "$IOS_UDID" -b
+          xcrun simctl install "$IOS_UDID" "$RUNNER_TEMP/App.app"
+          flows=(.maestro/flows/*.yaml)
+          half=$(( (${#flows[@]} + 1) / 2 ))
+          offset=$(( (${{ matrix.shard }} - 1) * half ))
+          node scripts/maestro/run.mjs ios "${flows[@]:offset:half}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: maestro-ios-${{ matrix.shard }}
+          path: build/maestro-ios
           if-no-files-found: warn

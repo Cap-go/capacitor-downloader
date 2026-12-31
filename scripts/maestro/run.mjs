@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createTestServer } from './server.mjs';
 
@@ -51,7 +51,20 @@ function sendMemoryPressure() {
   execFileSync('touch', ['-c', path], { timeout: 5000 });
 }
 
-const server = createTestServer(sendMemoryPressure);
+let child;
+let deadline;
+
+function monitor(name, seconds) {
+  clearTimeout(deadline);
+  console.log('Starting ' + name);
+  appendFileSync(output + '/progress.log', new Date().toISOString() + ' ' + name + '\n');
+  deadline = setTimeout(() => {
+    console.error(name + ' timed out after ' + seconds + 's');
+    process.kill(-child.pid, 'SIGKILL');
+  }, seconds * 1000);
+}
+
+const server = createTestServer(sendMemoryPressure, (name) => monitor(name, 90));
 const output = 'build/maestro-' + platform;
 mkdirSync(output, { recursive: true });
 if (android) await stopAndroid();
@@ -63,7 +76,7 @@ try {
     adb(['reverse', '--no-rebind', socket, socket]);
     reversed = true;
   }
-  const child = spawn(
+  child = spawn(
     'maestro',
     [
       ...(device ? ['--device', device] : []),
@@ -80,13 +93,15 @@ try {
       output,
       ...(flows.length ? flows : ['.maestro/flows']),
     ],
-    { stdio: 'inherit' },
+    { stdio: 'inherit', detached: true },
   );
+  monitor('Maestro startup', 180);
   process.once('SIGINT', () => child.kill('SIGINT'));
   process.once('SIGTERM', () => child.kill('SIGTERM'));
   const [code] = await once(child, 'exit');
   process.exitCode = code ?? 1;
 } finally {
+  clearTimeout(deadline);
   server.close();
   server.closeAllConnections();
   if (reversed) adb(['reverse', '--remove', socket]);

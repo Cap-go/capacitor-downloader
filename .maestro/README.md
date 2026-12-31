@@ -30,6 +30,13 @@ Pass a flow path to either test script to run just that case, for example
 `bun run verify:maestro:ios .maestro/flows/kill-relaunch.yaml`.
 Find JUnit results and diagnostics under `build/maestro-<platform>/`.
 
+CI builds one unsigned simulator app before booting any device. Two parallel jobs install
+the same archive and run disjoint halves of the sorted flow list. Each job starts Maestro once.
+The runner logs the active flow in `progress.log` and exits nonzero after 180 seconds
+without a first flow or 90 seconds without progress to the next launch.
+Each launch waits up to 15 seconds for the WebView to mount its controls before tapping
+the scenario button. Held responses expire after 20 seconds if the release never arrives.
+
 ## Coverage
 
 | Flow | Assertion |

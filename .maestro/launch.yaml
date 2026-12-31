@@ -1,8 +1,7 @@
 appId: app.capgo.downloader
 ---
+- runScript: start-flow.js
 - launchApp:
     arguments:
       downloaderE2E: enabled
-- extendedWaitUntil:
-    visible: Downloader ready
-    timeout: 15000
+- runScript: wait-ready.js

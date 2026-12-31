@@ -1,6 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 
+// Only an observed partial download is optional (for example, on URL rejection).
+const nextPhase = {
+  start: ['/ready'],
+  '/ready': ['/running'],
+  '/running': ['/in-flight', '/verified'],
+  '/in-flight': ['/verified'],
+  '/verified': [],
+};
+
 const chunk = Buffer.alloc(65536, 65);
 let background;
 let interruption;
@@ -19,21 +28,24 @@ export function createTestServer(sendMemoryPressure, startFlow, progress = () =>
     res.setHeader('Content-Type', 'application/octet-stream');
 
     if (route === '/start') {
+      if (!id) return res.writeHead(400).end();
       // The previous flow has returned. No response from it can serve the new launch.
       for (const response of held) response.destroy();
       launch?.resolve(false);
-      launch = { id: randomUUID(), ...Promise.withResolvers() };
+      launch = { id: randomUUID(), phase: 'start', ...Promise.withResolvers() };
       startFlow(id);
       res.setHeader('Content-Type', 'text/plain');
       return res.end(launch.id);
     }
-    if (route === '/ready' || route === '/wait-ready') {
+    if (Object.hasOwn(nextPhase, route)) {
+      if (!launch || id !== launch.id || !nextPhase[launch.phase].includes(route)) return res.writeHead(409).end();
+      launch.phase = route;
+      if (route === '/ready') launch.resolve(true);
+      progress();
+      return res.end('ok');
+    }
+    if (route === '/wait-ready') {
       if (!launch || id !== launch.id) return res.writeHead(409).end();
-      if (route === '/ready') {
-        launch.resolve(true);
-        progress();
-        return res.end('ok');
-      }
       const timeout = setTimeout(() => {
         console.error('Downloader panel did not report ready within 15s');
         res.writeHead(408).end();
@@ -49,11 +61,7 @@ export function createTestServer(sendMemoryPressure, startFlow, progress = () =>
     if (['/memory', '/background', '/a', '/b'].includes(route)) {
       held.add(res);
       res.once('close', () => held.delete(res));
-      progress();
     }
-    res.once('finish', () => {
-      if (res.statusCode < 400 || route === '/404' || route === '/503') progress();
-    });
     handleTransfer(route, id, res, sendMemoryPressure);
   });
 }

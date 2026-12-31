@@ -4,6 +4,7 @@ import { CapacitorDownloader as plugin } from '@capgo/capacitor-downloader';
 
 const ios = Capacitor.getPlatform() === 'ios';
 const server = 'http://127.0.0.1:18765';
+const launchId = navigator.userAgent.match(/DownloaderE2E\/([0-9a-f-]{36})/)?.[1];
 const directory = ios ? Directory.Documents : Directory.Data;
 const marker = { directory: Directory.Data, path: 'maestro-interrupted.txt' };
 const panel = document.querySelector('main');
@@ -15,6 +16,11 @@ status.textContent = 'Downloader ready';
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+async function report(phase) {
+  const { status } = await CapacitorHttp.get({ url: server + '/' + phase + '?' + launchId });
+  check(status === 200, 'Rejected launch phase ' + phase);
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -46,9 +52,13 @@ async function observe(id) {
   const active = new Set();
   let started;
   let finish;
-  const inFlight = new Promise((resolve) => {
+  const partial = new Promise((resolve) => {
     started = resolve;
   });
+  const inFlight = async () => {
+    await partial;
+    await report('in-flight');
+  };
   const finished = new Promise((resolve) => {
     finish = resolve;
   });
@@ -99,7 +109,7 @@ async function run(scenario) {
     );
   } else if (scenario === 'memory pressure') {
     await start(spec(id, 'memory'));
-    await inFlight;
+    await inFlight();
     const delivered = new Promise((resolve) => {
       window.addEventListener('downloaderMemoryPressure', resolve, { once: true });
     });
@@ -125,7 +135,7 @@ async function run(scenario) {
     });
     check(Number.isInteger(task.batchGeneration), 'Missing batch generation');
     check(task.childTaskIds?.length === 2 && new Set(task.childTaskIds).size === 2, 'Missing or duplicate child ids');
-    await inFlight;
+    await inFlight();
     // Android removes the child records as soon as the last transfer completes.
     for (const child of task.childTaskIds) {
       const state = await plugin.checkStatus({ id: child });
@@ -142,7 +152,7 @@ async function run(scenario) {
     }
   } else if (scenario === 'cancel' || scenario === 'interrupt') {
     await start(spec(id, scenario === 'interrupt' ? 'interrupt' : 'slow'));
-    await inFlight;
+    await inFlight();
     check(!events.length, 'Transfer already ended');
     if (scenario === 'interrupt') {
       await Filesystem.writeFile({ ...marker, data: id, encoding: Encoding.UTF8 });
@@ -180,7 +190,7 @@ async function run(scenario) {
       );
       await verifySize(id, 'blocker', 1);
     } else if (scenario === 'disconnect') {
-      await inFlight;
+      await inFlight();
       if (ios) {
         check(outcome.completed && events.length === 1, JSON.stringify(outcome));
         await verifySize(id, 'result', 1048576);
@@ -198,7 +208,7 @@ async function run(scenario) {
     await start(spec(id, background ? 'background' : 'ok'));
     let hidden = false;
     if (background) {
-      await inFlight;
+      await inFlight();
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) hidden = true;
       });
@@ -260,8 +270,10 @@ for (const name of [
     panel.replaceChildren(status);
     status.textContent = 'Running ' + name;
     try {
+      await report('running');
       await run(name);
       await plugin.removeAllListeners();
+      await report('verified');
       status.textContent = 'Passed ' + name;
     } catch (error) {
       status.textContent = 'Failed ' + name + ': ' + error.message;
@@ -271,5 +283,4 @@ for (const name of [
 }
 
 // Signal only after the debug panel has mounted. Maestro still taps the actual scenario button.
-const launchId = navigator.userAgent.match(/DownloaderE2E\/([0-9a-f-]{36})/)?.[1];
-if (launchId) requestAnimationFrame(() => CapacitorHttp.get({ url: server + '/ready?' + launchId }));
+requestAnimationFrame(() => report('ready'));

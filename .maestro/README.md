@@ -33,7 +33,9 @@ Find JUnit results and diagnostics under `build/maestro-<platform>/`.
 CI builds one unsigned simulator app before booting any device. Two parallel jobs install
 the same archive and run disjoint halves of the sorted flow list. Each job starts Maestro once.
 The runner logs the active flow in `progress.log`. The inactivity limit is 180 seconds
-during startup and 90 seconds during a flow. Maestro output and transfer activity refresh it.
+during startup and 90 seconds during a flow. Only the active launch can refresh the timer,
+once per milestone in order: panel ready, scenario started, partial transfer observed
+(when applicable), and assertions passed. Maestro output and ordinary HTTP traffic do not count.
 Held downloads stay open until release, the next launch or runner shutdown.
 Each launch gets a fresh UUID. Maestro waits up to 15 seconds for the WebView to
 acknowledge that UUID after mounting its controls, including on relaunch.

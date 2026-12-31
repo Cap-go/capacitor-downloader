@@ -1316,6 +1316,15 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             plugin.stop(stopChildCall);
             verify(stopChildCall, timeout(2000)).resolve(any());
 
+            PluginCall replacement = Mockito.mock(PluginCall.class);
+            when(replacement.getString("id")).thenReturn(child0);
+            when(replacement.getString("url")).thenReturn(server.url("/replacement").toString());
+            when(replacement.getString("destination")).thenReturn("files/settle-replacement.bin");
+            when(replacement.getString("androidHttpEngine")).thenReturn("okhttp");
+            when(replacement.getString("notification")).thenReturn("hidden");
+            plugin.download(replacement);
+            verify(replacement).reject("Download already exists");
+
             file1Release.countDown();
             waitForEvents(() -> !plugin.eventsNamed("downloadCompleted").isEmpty());
 
@@ -1330,8 +1339,15 @@ public class CapacitorDownloaderPluginBatchEntryTest {
             verify(failedStore).takeText(Mockito.eq("stop-settle-batch"), Mockito.anyLong());
             assertEquals(0, OkHttpDownloadForegroundService.peekLastKnownActiveDownloadsForTests());
 
+            Mockito.clearInvocations(replacement);
+            plugin.download(replacement);
+            verify(replacement, timeout(5000)).resolve(any());
+            waitForEvents(() -> plugin.eventsNamed("downloadCompleted").size() == 2);
+            assertEquals(child0, plugin.eventsNamed("downloadCompleted").get(1).data.getString("id"));
+
             new File(context.getFilesDir(), "settle-0.bin").delete();
             new File(context.getFilesDir(), "settle-1.bin").delete();
+            new File(context.getFilesDir(), "settle-replacement.bin").delete();
         } finally {
             file1Release.countDown();
             server.shutdown();

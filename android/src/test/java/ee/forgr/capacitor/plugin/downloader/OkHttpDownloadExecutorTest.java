@@ -1044,6 +1044,12 @@ public class OkHttpDownloadExecutorTest {
         assertEquals(4, semaphore.availablePermits());
     }
 
+    private static boolean isBlockedOnTransferSlot(Thread worker) {
+        return Arrays.stream(worker.getStackTrace()).anyMatch(
+            (frame) -> Semaphore.class.getName().equals(frame.getClassName()) && "acquire".equals(frame.getMethodName())
+        );
+    }
+
     @Test(timeout = 30_000)
     public void transferSlotsReturnAfterConcurrentSuccesses() throws Exception {
         assertTransferSlotsReturnAfterOutcomes(2, 0, 0);
@@ -2405,7 +2411,11 @@ public class OkHttpDownloadExecutorTest {
         assertFalse(success.get());
         assertFalse(cancelledFlag.get());
         assertNotNull(error.get());
-        assertNull(wifiExecutor.getActive("invalid-resubmitted"));
+        assertSame(reservation, wifiExecutor.getActive("invalid-resubmitted"));
+        assertEquals(OkHttpDownloadExecutor.State.ERROR, reservation.state);
+        assertEquals(error.get(), reservation.errorMessage);
+        wifiExecutor.clearCompleted(reservation);
+        assertNotNull(wifiExecutor.beginTransfer("invalid-resubmitted"));
         assertEquals(0, wifiExecutor.parkedTransferCount());
         assertEquals(4, wifiExecutor.availableTransferSlots());
         pool.shutdownNow();
@@ -3457,10 +3467,10 @@ public class OkHttpDownloadExecutorTest {
             }
             assertEquals(0, netExecutor.parkedTransferCount());
             long waitAcquireDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (targetWorkerRef.get().getState() != Thread.State.WAITING && System.nanoTime() < waitAcquireDeadline) {
+            while (!isBlockedOnTransferSlot(targetWorkerRef.get()) && System.nanoTime() < waitAcquireDeadline) {
                 Thread.sleep(10L);
             }
-            assertEquals(Thread.State.WAITING, targetWorkerRef.get().getState());
+            assertTrue("target must block in transferSlots.acquire()", isBlockedOnTransferSlot(targetWorkerRef.get()));
 
             // Drop cellular while target is queued for a slot, then release the 4 holders.
             activeNetwork.set(null);

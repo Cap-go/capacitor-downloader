@@ -194,7 +194,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
     }
 
     private boolean isDownloadIdTaken(String id) {
-        return downloads.containsKey(id) || batches.containsKey(id);
+        return downloads.containsKey(id) || batches.containsKey(id) || batchChildOwners.containsKey(id);
     }
 
     private boolean reserveBatchRootIfAvailable(String batchId, DownloadBatchState batchState) {
@@ -471,7 +471,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         }
 
         final long pendingToken = reservePendingDownload();
-        if (downloads.putIfAbsent(id, pendingToken) != null) {
+        if (!reserveTaskIdIfAvailable(id, pendingToken)) {
             call.reject("Download already exists");
             return;
         }
@@ -1239,13 +1239,15 @@ public class CapacitorDownloaderPlugin extends Plugin {
     }
 
     private void unregisterBatchChild(String batchId, String childId) {
-        if (!batchId.equals(batchChildOwners.get(childId))) {
-            return;
-        }
-        batchChildOwners.remove(childId, batchId);
-        Long trackedDownloadId = downloads.get(childId);
-        if (trackedDownloadId != null) {
-            downloads.remove(childId, trackedDownloadId);
+        synchronized (taskIdReservationLock) {
+            if (!batchId.equals(batchChildOwners.get(childId))) {
+                return;
+            }
+            Long trackedDownloadId = downloads.get(childId);
+            if (trackedDownloadId != null) {
+                downloads.remove(childId, trackedDownloadId);
+            }
+            batchChildOwners.remove(childId, batchId);
         }
     }
 
@@ -1438,7 +1440,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         }
 
         final long pendingToken = reservePendingDownload();
-        if (downloads.putIfAbsent(id, pendingToken) != null) {
+        if (!reserveTaskIdIfAvailable(id, pendingToken)) {
             call.reject("Download already exists");
             return;
         }

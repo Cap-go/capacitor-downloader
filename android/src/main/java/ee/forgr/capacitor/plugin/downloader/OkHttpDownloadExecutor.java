@@ -381,7 +381,12 @@ public class OkHttpDownloadExecutor {
             resubmitExecutor,
             connectivityManager != null
         );
-        runSession(session);
+        try {
+            runSession(session);
+        } catch (RuntimeException error) {
+            activeDownloads.remove(id, reserved);
+            throw error;
+        }
     }
 
     private static final class LocalFileIoException extends IOException {
@@ -744,9 +749,6 @@ public class OkHttpDownloadExecutor {
                             failWithError(active, message, completionListener);
                             return;
                         }
-                    } catch (RuntimeException e) {
-                        activeDownloads.remove(id, active);
-                        throw e;
                     }
                 }
             } catch (InterruptedException e) {
@@ -1220,12 +1222,11 @@ public class OkHttpDownloadExecutor {
                 try {
                     runSession(session);
                 } catch (RuntimeException error) {
-                    activeDownloads.remove(session.active.id, session.active);
-                    failWithError(
-                        session.active,
-                        error.getMessage() != null ? error.getMessage() : "Download failed",
-                        session.completionListener
-                    );
+                    if (session.active.cancelled.get() || activeDownloads.get(session.active.id) != session.active) {
+                        finishCancelled(session.active, null, session.active.id, session.completionListener);
+                    } else {
+                        failWithError(session.active, error.getMessage(), session.completionListener);
+                    }
                 }
             });
         } catch (RejectedExecutionException rejected) {

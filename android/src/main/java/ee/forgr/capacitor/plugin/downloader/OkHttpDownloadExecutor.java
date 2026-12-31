@@ -189,10 +189,7 @@ public class OkHttpDownloadExecutor {
             try {
                 ensureDestinationParentDirectory(destinationFile);
             } catch (IOException setupError) {
-                active.state = State.ERROR;
-                active.errorMessage =
-                    setupError.getMessage() != null && !setupError.getMessage().isEmpty() ? setupError.getMessage() : "Download failed";
-                completionListener.onFinished(id, false, false, active.errorMessage);
+                finishFailed(active, null, setupError.getMessage(), completionListener);
                 return;
             }
             File parent = destinationFile.getParentFile();
@@ -214,9 +211,7 @@ public class OkHttpDownloadExecutor {
                     if ("wifi-only".equals(network)) {
                         wifiNetwork = resolveWifiNetworkForTransfer(network);
                         if (wifiNetwork == null || !isWifiNetworkUsable(wifiNetwork)) {
-                            active.state = State.ERROR;
-                            active.errorMessage = "Wi-Fi required for this download";
-                            completionListener.onFinished(id, false, false, active.errorMessage);
+                            finishFailed(active, null, "Wi-Fi required for this download", completionListener);
                             return;
                         }
                         active.boundWifiNetwork = wifiNetwork;
@@ -261,36 +256,24 @@ public class OkHttpDownloadExecutor {
                         }
 
                         if (url.regionMatches(true, 0, "https:", 0, 6) && !response.request().url().isHttps()) {
-                            active.state = State.ERROR;
-                            active.errorMessage = "HTTPS to HTTP redirect is not allowed";
-                            tempFile.delete();
-                            completionListener.onFinished(id, false, false, active.errorMessage);
+                            finishFailed(active, tempFile, "HTTPS to HTTP redirect is not allowed", completionListener);
                             return;
                         }
 
                         int code = response.code();
                         if (code == 206) {
-                            active.state = State.ERROR;
-                            active.errorMessage = "Partial content (HTTP 206) is not supported";
-                            tempFile.delete();
-                            completionListener.onFinished(id, false, false, active.errorMessage);
+                            finishFailed(active, tempFile, "Partial content (HTTP 206) is not supported", completionListener);
                             return;
                         }
 
                         if (!response.isSuccessful()) {
-                            active.state = State.ERROR;
-                            active.errorMessage = "HTTP " + code;
-                            tempFile.delete();
-                            completionListener.onFinished(id, false, false, active.errorMessage);
+                            finishFailed(active, tempFile, "HTTP " + code, completionListener);
                             return;
                         }
 
                         ResponseBody body = response.body();
                         if (body == null) {
-                            active.state = State.ERROR;
-                            active.errorMessage = "Empty response body";
-                            tempFile.delete();
-                            completionListener.onFinished(id, false, false, active.errorMessage);
+                            finishFailed(active, tempFile, "Empty response body", completionListener);
                             return;
                         }
 
@@ -350,9 +333,7 @@ public class OkHttpDownloadExecutor {
                     }
                     String message = e.getMessage();
                     if (DownloadConnectionRetry.isFilesystemIoMessage(message)) {
-                        active.state = State.ERROR;
-                        active.errorMessage = message != null && !message.isEmpty() ? message : "Download failed";
-                        completionListener.onFinished(id, false, false, active.errorMessage);
+                        finishFailed(active, null, message, completionListener);
                         return;
                     }
                     if (DownloadConnectionRetry.isRetryableConnectionFailure(e) && retriesRemaining > 0) {
@@ -374,9 +355,7 @@ public class OkHttpDownloadExecutor {
                                 Thread.sleep(slice);
                             } catch (InterruptedException interrupted) {
                                 Thread.currentThread().interrupt();
-                                active.state = State.ERROR;
-                                active.errorMessage = "Download interrupted";
-                                completionListener.onFinished(id, false, false, active.errorMessage);
+                                finishFailed(active, null, "Download interrupted", completionListener);
                                 return;
                             }
                             slept += slice;
@@ -384,9 +363,7 @@ public class OkHttpDownloadExecutor {
                         retriesRemaining--;
                         continue attemptLoop;
                     }
-                    active.state = State.ERROR;
-                    active.errorMessage = message != null && !message.isEmpty() ? message : "Download failed";
-                    completionListener.onFinished(id, false, false, active.errorMessage);
+                    finishFailed(active, null, message, completionListener);
                     return;
                 } catch (RuntimeException e) {
                     activeDownloads.remove(id, active);
@@ -396,9 +373,7 @@ public class OkHttpDownloadExecutor {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             activeDownloads.remove(id, active);
-            active.state = State.ERROR;
-            active.errorMessage = "Download interrupted";
-            completionListener.onFinished(id, false, false, active.errorMessage);
+            finishFailed(active, null, "Download interrupted", completionListener);
         } finally {
             if (acquired) {
                 transferSlots.release();
@@ -436,6 +411,26 @@ public class OkHttpDownloadExecutor {
             active.state = State.DONE;
             return true;
         }
+    }
+
+    private void finishFailed(ActiveDownload active, File tempFile, String message, CompletionListener completionListener) {
+        // Claim the result under the same lock as cancellation and commit. Run callbacks outside it.
+        boolean cancelled;
+        synchronized (active) {
+            cancelled = active.cancelled.get();
+            if (!cancelled) {
+                active.errorMessage = message != null && !message.isEmpty() ? message : "Download failed";
+                active.state = State.ERROR;
+            }
+        }
+        if (cancelled) {
+            finishCancelled(active, tempFile, active.id, completionListener);
+            return;
+        }
+        if (tempFile != null) {
+            tempFile.delete();
+        }
+        completionListener.onFinished(active.id, false, false, active.errorMessage);
     }
 
     private void finishCancelled(ActiveDownload active, File tempFile, String id, CompletionListener completionListener) {
@@ -594,16 +589,7 @@ public class OkHttpDownloadExecutor {
             return false;
         }
         synchronized (active) {
-            if (active.state == State.DONE) {
-                return false;
-            }
-        }
-        return cancelUnlessCommittedLocked(active, id, destinationFile);
-    }
-
-    private boolean cancelUnlessCommittedLocked(ActiveDownload active, String id, File destinationFile) {
-        synchronized (active) {
-            if (active.state == State.DONE || active.cancelled.get()) {
+            if (active.state == State.DONE || active.state == State.ERROR || active.cancelled.get()) {
                 return false;
             }
             active.cancelled.set(true);

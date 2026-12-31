@@ -743,8 +743,16 @@ public class CapacitorDownloaderPlugin extends Plugin {
                                 return;
                             }
                             long[] bytes = okHttpDownloadExecutor.progressBytes(childId);
-                            notifyBatchProgress(batchId, fileRequest.index, progress, bytes[0], bytes[1]);
-                            okHttpProgressNotifier.update(batchId, batch.overallProgress());
+                            batch.updateFileProgress(fileRequest.index, progress);
+                            float overall = batch.overallProgress();
+                            // A child stop can retire this generation while progress is being calculated.
+                            synchronized (okHttpBatchHandoffLock) {
+                                if (!ownsBatch(batchId, batch) || batch.failed.get() || batch.cancelled.get()) {
+                                    return;
+                                }
+                                emitBatchProgress(batchId, fileRequest.index, progress, overall, bytes[0], bytes[1]);
+                                okHttpProgressNotifier.update(batchId, overall);
+                            }
                         }),
                     (childId, success, cancelled, errorMessage) ->
                         handler.post(() -> {
@@ -856,8 +864,37 @@ public class CapacitorDownloaderPlugin extends Plugin {
         for (BatchFileRequest fileRequest : fileRequests) {
             String childId = DownloadBatchState.fileTaskId(batch.batchId, batch.generation, fileRequest.index);
             if (!batch.isFileCompleted(fileRequest.index)) {
+                OkHttpDownloadExecutor.ActiveDownload reservation = okHttpDownloadExecutor.getActive(childId);
                 okHttpDownloadExecutor.cancelUnlessCommitted(childId, fileRequest.destinationFile);
+                // Teardown discards queued failures, so release their reservations before the batch ID is freed.
+                if (reservation != null && reservation.state == OkHttpDownloadExecutor.State.ERROR) {
+                    okHttpDownloadExecutor.clearCompleted(reservation);
+                }
             }
+        }
+    }
+
+    private boolean tryStopOkHttpBatchChild(PluginCall call, String id) {
+        DownloadBatchState.BatchIdParts child = resolveOwnedBatchChild(id);
+        if (child == null || !isCurrentOkHttpDownload(id)) {
+            return false;
+        }
+        synchronized (okHttpBatchHandoffLock) {
+            DownloadBatchState batch = batches.get(child.batchId);
+            OkHttpBatchOwnership ownership = okHttpBatches.get(child.batchId);
+            if (batch == null || batch.generation != child.generation || ownership == null || ownership.generation != child.generation) {
+                return false;
+            }
+            // A terminal transfer may still have its success or failure callback queued.
+            File destination = ownership.fileRequests.get(child.fileIndex).destinationFile;
+            boolean cancelled = okHttpDownloadExecutor.cancelUnlessCommitted(id, destination);
+            if (cancelled) {
+                // The batch can no longer succeed, but an explicit stop must not show a failure notification.
+                discardFailedNotificationText(batch.batchId, batch.generation);
+                failOkHttpBatch(batch, "Download was cancelled", child.fileIndex);
+            }
+            call.resolve(new JSObject().put("removed", cancelled));
+            return true;
         }
     }
 
@@ -1064,8 +1101,10 @@ public class CapacitorDownloaderPlugin extends Plugin {
         }
 
         batch.updateFileProgress(fileIndex, fileProgress);
-        float overall = batch.overallProgress();
+        emitBatchProgress(batchId, fileIndex, fileProgress, batch.overallProgress(), bytesWritten, bytesTotal);
+    }
 
+    private void emitBatchProgress(String batchId, int fileIndex, float fileProgress, float overall, long bytesWritten, long bytesTotal) {
         JSObject progressData = new JSObject();
         progressData.put("id", batchId);
         progressData.put("progress", overall);
@@ -1659,6 +1698,10 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         if (batches.containsKey(id)) {
             stopBatch(call, id);
+            return;
+        }
+
+        if (tryStopOkHttpBatchChild(call, id)) {
             return;
         }
 

@@ -138,7 +138,14 @@ try {
   const [code] = await once(child, 'exit');
   process.exitCode = stalled ? 1 : (code ?? 1);
 } finally {
-  if (process.exitCode !== 0) saveDebugOutput();
+  if (process.exitCode !== 0) {
+    try {
+      saveDebugOutput();
+    } catch (error) {
+      // Keep the original failure and the cleanup below.
+      console.warn('Could not save debug output: ' + error.message);
+    }
+  }
   clearTimeout(deadline);
   server.close();
   server.closeAllConnections();

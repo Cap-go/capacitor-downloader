@@ -98,4 +98,32 @@ public class DownloadConnectionRetryTest {
         first.initCause(second);
         assertFalse(DownloadConnectionRetry.isRetryableConnectionFailure(first));
     }
+
+    @Test
+    public void normalizeNetworkWaitTimeoutDefaultsCapsAndAcceptsZero() {
+        assertEquals(300_000L, DownloadConnectionRetry.DEFAULT_NETWORK_WAIT_TIMEOUT_MS);
+        assertEquals(1_800_000L, DownloadConnectionRetry.MAX_NETWORK_WAIT_TIMEOUT_MS);
+        assertEquals(DownloadConnectionRetry.DEFAULT_NETWORK_WAIT_TIMEOUT_MS, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(null));
+        assertEquals(0L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(0L));
+        assertEquals(15_000L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(15_000L));
+        assertEquals(1_800_000L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(1_800_000L));
+        assertEquals(1_800_000L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(1_800_001L));
+        assertEquals(1_800_000L, DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(3_600_000L));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void normalizeNetworkWaitTimeoutRejectsNegative() {
+        DownloadConnectionRetry.normalizeNetworkWaitTimeoutMs(-1L);
+    }
+
+    @Test
+    public void detectsWifiDropIoMessagesAsRetryable() {
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("Network is unreachable")));
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("Network is down")));
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("Software caused connection abort")));
+        assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("bindSocket failed: ENONET")));
+        assertFalse(
+            DownloadConnectionRetry.isRetryableConnectionFailure(new IOException("Could not create destination directory: Network is down"))
+        );
+    }
 }

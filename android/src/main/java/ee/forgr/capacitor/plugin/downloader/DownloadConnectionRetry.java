@@ -15,6 +15,9 @@ import javax.net.ssl.SSLException;
 final class DownloadConnectionRetry {
 
     static final long MAX_RETRY_DELAY_MS = 600_000L;
+    static final long DEFAULT_NETWORK_WAIT_TIMEOUT_MS = 300_000L;
+    // 30 minutes cap (explicitly requested in PR #172); default remains 5 minutes.
+    static final long MAX_NETWORK_WAIT_TIMEOUT_MS = 1_800_000L;
 
     private DownloadConnectionRetry() {}
 
@@ -26,6 +29,16 @@ final class DownloadConnectionRetry {
             throw new IllegalArgumentException("retries must be >= 0");
         }
         return raw;
+    }
+
+    static long normalizeNetworkWaitTimeoutMs(Long raw) {
+        if (raw == null) {
+            return DEFAULT_NETWORK_WAIT_TIMEOUT_MS;
+        }
+        if (raw < 0L) {
+            throw new IllegalArgumentException("networkWaitTimeoutMs must be >= 0");
+        }
+        return Math.min(raw, MAX_NETWORK_WAIT_TIMEOUT_MS);
     }
 
     static long delayMillisForAttempt(int connectionFailureAttempt) {
@@ -79,7 +92,11 @@ final class DownloadConnectionRetry {
                 lower.contains("connection reset") ||
                 lower.contains("unexpected end of stream") ||
                 lower.contains("failed to connect") ||
-                lower.contains("broken pipe")
+                lower.contains("broken pipe") ||
+                lower.contains("network is unreachable") ||
+                lower.contains("network is down") ||
+                lower.contains("software caused connection abort") ||
+                lower.contains("bindsocket failed")
             ) {
                 return true;
             }

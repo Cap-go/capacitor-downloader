@@ -175,6 +175,8 @@ jobs:
         if: always()
         with:
           name: maestro-android
+          # Maestro writes its debug log under a hidden .maestro folder.
+          include-hidden-files: true
           path: build/maestro-android
           if-no-files-found: warn
 
@@ -218,6 +220,14 @@ jobs:
       MAESTRO_CLI_NO_ANALYTICS: '1'
     steps:
       - uses: actions/checkout@v7
+      - name: Start simulator boot
+        shell: bash
+        run: |
+          set -euo pipefail
+          IOS_UDID=$(xcrun simctl list devices available -j | jq -er 'first(.devices[][] | select(.name | startswith("iPhone")) | .udid)')
+          echo "IOS_UDID=$IOS_UDID" >> "$GITHUB_ENV"
+          # Boot in the background while the remaining setup runs.
+          xcrun simctl boot "$IOS_UDID"
       - uses: actions/setup-node@v7
         with:
           node-version: 26.x
@@ -226,6 +236,9 @@ jobs:
           distribution: zulu
           java-version: '21'
       - *install-maestro
+      - name: Warm Maestro
+        shell: bash
+        run: (maestro --version > /dev/null 2>&1 &)
       - uses: actions/download-artifact@v5
         with:
           name: maestro-ios-app
@@ -235,8 +248,6 @@ jobs:
         run: |
           set -euo pipefail
           tar -xf "$RUNNER_TEMP/maestro-ios.tar" -C "$RUNNER_TEMP"
-          IOS_UDID=$(xcrun simctl list devices available -j | jq -er 'first(.devices[][] | select(.name | startswith("iPhone")) | .udid)')
-          export IOS_UDID
           xcrun simctl bootstatus "$IOS_UDID" -b
           xcrun simctl install "$IOS_UDID" "$RUNNER_TEMP/App.app"
           flows=(.maestro/flows/*.yaml)
@@ -247,5 +258,7 @@ jobs:
         if: always()
         with:
           name: maestro-ios-${{ matrix.shard }}
+          # Maestro writes its debug log under a hidden .maestro folder.
+          include-hidden-files: true
           path: build/maestro-ios
           if-no-files-found: warn

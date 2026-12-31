@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createTestServer } from './server.mjs';
 
@@ -54,6 +55,23 @@ function sendMemoryPressure() {
 let child;
 let deadline;
 let activeFlow;
+let stalled = false;
+const started = Date.now();
+
+// Keep Maestro and driver logs from this run when it fails, including a watchdog kill.
+function saveDebugOutput() {
+  const sources = [
+    [homedir() + '/.maestro/tests', 'maestro-tests'],
+    [homedir() + '/Library/Logs/maestro/xctest_runner_logs', 'xctest-runner-logs'],
+  ];
+  for (const [dir, name] of sources) {
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir)) {
+      if (statSync(dir + '/' + entry).mtimeMs < started) continue;
+      cpSync(dir + '/' + entry, output + '/' + name + '/' + entry, { recursive: true });
+    }
+  }
+}
 
 function monitor(name) {
   const label = name ?? 'Maestro startup';
@@ -68,8 +86,19 @@ function monitor(name) {
   clearTimeout(deadline);
   deadline = setTimeout(() => {
     console.error((activeFlow ?? 'Maestro startup') + ' stalled for ' + seconds + 's without progress');
+    stalled = true;
     process.kill(-child.pid, 'SIGKILL');
   }, seconds * 1000);
+}
+
+// The iOS run must not start adb or look for Android devices.
+function maestroEnv() {
+  const env = { ...process.env };
+  if (!android) {
+    for (const name of ['ANDROID_HOME', 'ANDROID_SDK_ROOT', 'ANDROID_SDK_HOME', 'ANDROID_SDK', 'ANDROID'])
+      delete env[name];
+  }
+  return env;
 }
 
 const server = createTestServer(sendMemoryPressure, monitor, () => deadline.refresh());
@@ -101,14 +130,15 @@ try {
       output,
       ...(flows.length ? flows : ['.maestro/flows']),
     ],
-    { stdio: 'inherit', detached: true },
+    { stdio: 'inherit', detached: true, env: maestroEnv() },
   );
   monitor();
   process.once('SIGINT', () => child.kill('SIGINT'));
   process.once('SIGTERM', () => child.kill('SIGTERM'));
   const [code] = await once(child, 'exit');
-  process.exitCode = code ?? 1;
+  process.exitCode = stalled ? 1 : (code ?? 1);
 } finally {
+  if (process.exitCode !== 0) saveDebugOutput();
   clearTimeout(deadline);
   server.close();
   server.closeAllConnections();

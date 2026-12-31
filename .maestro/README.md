@@ -2,7 +2,7 @@
 
 Run from the repository root with Bun, Node 26, Java 21 and Maestro CLI 2.4.0.
 Use one dedicated simulator or emulator at a time. The runner binds 127.0.0.1:18765.
-Only a debug app built in Vite's maestro mode with the explicit downloaderE2E launch argument loads the test panel.
+Only a debug app built in Vite's maestro mode with the downloaderE2E flag and a launch UUID loads the test panel.
 
 ## Android
 
@@ -32,10 +32,11 @@ Find JUnit results and diagnostics under `build/maestro-<platform>/`.
 
 CI builds one unsigned simulator app before booting any device. Two parallel jobs install
 the same archive and run disjoint halves of the sorted flow list. Each job starts Maestro once.
-The runner logs the active flow in `progress.log` and exits nonzero after 180 seconds
-without a first flow or 90 seconds without progress to the next launch.
-Each launch waits up to 15 seconds for the WebView to mount its controls before tapping
-the scenario button. Held responses expire after 20 seconds if the release never arrives.
+The runner logs the active flow in `progress.log`. The inactivity limit is 180 seconds
+during startup and 90 seconds during a flow. Maestro output and transfer activity refresh it.
+Held downloads stay open until release, the next launch or runner shutdown.
+Each launch gets a fresh UUID. Maestro waits up to 15 seconds for the WebView to
+acknowledge that UUID after mounting its controls, including on relaunch.
 
 ## Coverage
 

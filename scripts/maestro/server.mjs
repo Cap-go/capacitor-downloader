@@ -1,59 +1,64 @@
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 
 const chunk = Buffer.alloc(65536, 65);
-const held = {
-  '/memory': 'memory-pressure-signal',
-  '/background': 'background',
-  '/a': 'parallel-batch',
-  '/b': 'parallel-batch',
-};
-let ready;
 let background;
 let interruption;
 const batches = new Map();
 const memoryTransfers = new Map();
 const disconnected = new Set();
 
-export function createTestServer(sendMemoryPressure, startFlow) {
-  return createServer((req, res) => handleRequest(req, res, sendMemoryPressure, startFlow));
+export function createTestServer(sendMemoryPressure, startFlow, progress = () => {}) {
+  let launch;
+  const held = new Set();
+
+  return createServer((req, res) => {
+    const [route, id] = req.url.split('?');
+    console.log(req.url);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/octet-stream');
+
+    if (route === '/start') {
+      // The previous flow has returned. No response from it can serve the new launch.
+      for (const response of held) response.destroy();
+      launch?.resolve(false);
+      launch = { id: randomUUID(), ...Promise.withResolvers() };
+      startFlow(id);
+      res.setHeader('Content-Type', 'text/plain');
+      return res.end(launch.id);
+    }
+    if (route === '/ready' || route === '/wait-ready') {
+      if (!launch || id !== launch.id) return res.writeHead(409).end();
+      if (route === '/ready') {
+        launch.resolve(true);
+        progress();
+        return res.end('ok');
+      }
+      const timeout = setTimeout(() => {
+        console.error('Downloader panel did not report ready within 15s');
+        res.writeHead(408).end();
+      }, 15000);
+      res.once('close', () => clearTimeout(timeout));
+      launch.promise.then((current) => {
+        if (!res.writableEnded) res.writeHead(current ? 200 : 409).end();
+      });
+      return;
+    }
+
+    // Only the runner's inactivity watchdog can expire an active flow's held downloads.
+    if (['/memory', '/background', '/a', '/b'].includes(route)) {
+      held.add(res);
+      res.once('close', () => held.delete(res));
+      progress();
+    }
+    res.once('finish', () => {
+      if (res.statusCode < 400 || route === '/404' || route === '/503') progress();
+    });
+    handleTransfer(route, id, res, sendMemoryPressure);
+  });
 }
 
-function handleRequest(req, res, sendMemoryPressure, startFlow) {
-  const [route, id] = req.url.split('?');
-  console.log(req.url);
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Type', 'application/octet-stream');
-
-  if (route === '/start') {
-    ready = Promise.withResolvers();
-    startFlow(id);
-    return res.end('started');
-  }
-  if (route === '/ready') {
-    ready?.resolve();
-    return res.end('ok');
-  }
-  if (route === '/wait-ready' && ready) {
-    const timeout = setTimeout(() => {
-      console.error('Downloader panel did not report ready within 15s');
-      res.writeHead(408).end();
-    }, 15000);
-    ready.promise.then(() => {
-      clearTimeout(timeout);
-      if (!res.writableEnded) res.end('ready');
-    });
-    return;
-  }
-
-  // Never leave a partial response open if the app misses a native callback.
-  if (held[route]) {
-    const timer = setTimeout(() => {
-      console.error(held[route] + ': timed out waiting for release of ' + id);
-      res.destroy();
-    }, 20000);
-    res.once('close', () => clearTimeout(timer));
-  }
-
+function handleTransfer(route, id, res, sendMemoryPressure) {
   if (route === '/ok') return res.end(chunk);
   if (route === '/404' || route === '/503') return res.writeHead(Number(route.slice(1))).end('error');
 

@@ -59,12 +59,16 @@ function monitor(name, seconds) {
   console.log('Starting ' + name);
   appendFileSync(output + '/progress.log', new Date().toISOString() + ' ' + name + '\n');
   deadline = setTimeout(() => {
-    console.error(name + ' timed out after ' + seconds + 's');
+    console.error(name + ' stalled for ' + seconds + 's without progress');
     process.kill(-child.pid, 'SIGKILL');
   }, seconds * 1000);
 }
 
-const server = createTestServer(sendMemoryPressure, (name) => monitor(name, 90));
+function progress() {
+  deadline?.refresh();
+}
+
+const server = createTestServer(sendMemoryPressure, (name) => monitor(name, 90), progress);
 const output = 'build/maestro-' + platform;
 mkdirSync(output, { recursive: true });
 if (android) await stopAndroid();
@@ -93,9 +97,13 @@ try {
       output,
       ...(flows.length ? flows : ['.maestro/flows']),
     ],
-    { stdio: 'inherit', detached: true },
+    { stdio: ['inherit', 'pipe', 'inherit'], detached: true },
   );
   monitor('Maestro startup', 180);
+  child.stdout.pipe(process.stdout);
+  child.stdout.on('data', (chunk) => {
+    if (chunk.toString().trim()) progress();
+  });
   process.once('SIGINT', () => child.kill('SIGINT'));
   process.once('SIGTERM', () => child.kill('SIGTERM'));
   const [code] = await once(child, 'exit');

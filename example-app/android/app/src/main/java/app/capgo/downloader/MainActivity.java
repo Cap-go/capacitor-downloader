@@ -14,10 +14,12 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        String launchId = getIntent().getStringExtra("downloaderLaunchId");
         downloaderE2E = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-            "enabled".equals(getIntent().getStringExtra("downloaderE2E"));
+            "enabled".equals(getIntent().getStringExtra("downloaderE2E")) &&
+            launchId != null && launchId.matches("[0-9a-f-]{36}");
         if (downloaderE2E) {
-            config = new CapConfig.Builder(this).setAppendedUserAgentString("DownloaderE2E").create();
+            config = new CapConfig.Builder(this).setAppendedUserAgentString("DownloaderE2E/" + launchId).create();
         }
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);

@@ -271,4 +271,5 @@ for (const name of [
 }
 
 // Signal only after the debug panel has mounted. Maestro still taps the actual scenario button.
-requestAnimationFrame(() => CapacitorHttp.get({ url: server + '/ready' }));
+const launchId = navigator.userAgent.match(/DownloaderE2E\/([0-9a-f-]{36})/)?.[1];
+if (launchId) requestAnimationFrame(() => CapacitorHttp.get({ url: server + '/ready?' + launchId }));

@@ -1,10 +1,15 @@
 package ee.forgr.capacitor.plugin.downloader;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Locale;
+import java.util.Set;
 import javax.net.ssl.SSLException;
 
 final class DownloadConnectionRetry {
@@ -33,8 +38,27 @@ final class DownloadConnectionRetry {
     }
 
     static boolean isRetryableConnectionFailure(IOException error) {
-        if (isFilesystemIoMessage(error.getMessage())) {
+        if (error == null) {
             return false;
+        }
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        boolean retryable = false;
+        Throwable current = error;
+        while (current != null && visited.add(current)) {
+            if (isFilesystemIoMessage(current.getMessage())) {
+                return false;
+            }
+            if (!retryable && current instanceof IOException ioError && isDirectRetryableConnectionFailure(ioError)) {
+                retryable = true;
+            }
+            current = current.getCause();
+        }
+        return retryable;
+    }
+
+    private static boolean isDirectRetryableConnectionFailure(IOException error) {
+        if (error instanceof EOFException) {
+            return true;
         }
         if (error instanceof SocketTimeoutException) {
             return true;
@@ -53,7 +77,7 @@ final class DownloadConnectionRetry {
         }
         String message = error.getMessage();
         if (message != null) {
-            String lower = message.toLowerCase();
+            String lower = message.toLowerCase(Locale.ROOT);
             if (
                 lower.contains("stream was reset") ||
                 lower.contains("connection reset") ||
@@ -63,10 +87,6 @@ final class DownloadConnectionRetry {
             ) {
                 return true;
             }
-        }
-        Throwable cause = error.getCause();
-        if (cause instanceof IOException causeIo && cause != error) {
-            return isRetryableConnectionFailure(causeIo);
         }
         return false;
     }

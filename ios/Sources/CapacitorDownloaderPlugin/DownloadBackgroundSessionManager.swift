@@ -193,7 +193,9 @@ final class DownloadBackgroundSessionManager: NSObject {
         let entry = pendingFlushCompletionHandlers.remove(at: index)
         flushHandlerLock.unlock()
         entry.fallbackWorkItem?.cancel()
-        DispatchQueue.main.async(execute: entry.handler)
+        DownloadDestinationStore.shared.flushPersistence {
+            DispatchQueue.main.async(execute: entry.handler)
+        }
         return true
     }
 
@@ -204,7 +206,9 @@ final class DownloadBackgroundSessionManager: NSObject {
         flushHandlerLock.unlock()
         for entry in handlers {
             entry.fallbackWorkItem?.cancel()
-            DispatchQueue.main.async(execute: entry.handler)
+            DownloadDestinationStore.shared.flushPersistence {
+                DispatchQueue.main.async(execute: entry.handler)
+            }
         }
     }
 
@@ -266,31 +270,41 @@ final class DownloadBackgroundSessionManager: NSObject {
                 self.enqueueBackgroundCompletionHandlerUntilFlush(handler)
                 return
             }
-            DispatchQueue.main.async(execute: handler)
+            DownloadDestinationStore.shared.flushPersistence {
+                DispatchQueue.main.async(execute: handler)
+            }
         }
     }
 
     func rehydrateTasks(completion: @escaping ([URLSessionTask]) -> Void) {
+        rehydrateTasksWithSessions { entries in
+            completion(entries.map(\.task))
+        }
+    }
+
+    func rehydrateTasksWithSessions(
+        completion: @escaping ([(sessionIdentifier: String, task: URLSessionTask)]) -> Void
+    ) {
         guard mainSession != nil, wifiOnlySession != nil else {
             completion([])
             return
         }
         let group = DispatchGroup()
-        var collected: [URLSessionTask] = []
+        var collected: [(sessionIdentifier: String, task: URLSessionTask)] = []
         let collectLock = NSLock()
-        let collect: ([URLSessionTask]) -> Void = { tasks in
+        let collect: (String, [URLSessionTask]) -> Void = { sessionIdentifier, tasks in
             collectLock.lock()
-            collected.append(contentsOf: tasks)
+            collected.append(contentsOf: tasks.map { (sessionIdentifier, $0) })
             collectLock.unlock()
         }
         group.enter()
         mainSession.getAllTasks { tasks in
-            collect(tasks)
+            collect(DownloadSessionIdentifiers.main, tasks)
             group.leave()
         }
         group.enter()
         wifiOnlySession.getAllTasks { tasks in
-            collect(tasks)
+            collect(DownloadSessionIdentifiers.wifiOnly, tasks)
             group.leave()
         }
         group.notify(queue: .global(qos: .utility)) {

@@ -1,0 +1,7 @@
+appId: app.capgo.downloader
+---
+- runFlow: ../launch.yaml
+- tapOn: "bad URL"
+- extendedWaitUntil:
+    visible: Passed bad URL
+    timeout: 20000

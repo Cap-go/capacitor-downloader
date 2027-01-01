@@ -1,0 +1,8 @@
+appId: app.capgo.downloader
+---
+- runScript: start-flow.js
+- launchApp:
+    arguments:
+      downloaderE2E: enabled
+      downloaderLaunchId: ${output.launchId}
+- runScript: wait-ready.js

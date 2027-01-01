@@ -1,0 +1,26 @@
+appId: app.capgo.downloader
+---
+- runFlow: ../launch.yaml
+- tapOn: "background"
+- extendedWaitUntil:
+    visible: Ready to background
+    timeout: 15000
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - launchApp:
+          appId: com.apple.Preferences
+          stopApp: false
+      - assertVisible: Settings
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - pressKey: Home
+- runScript: ../finish-background.js
+- launchApp:
+    stopApp: false
+- extendedWaitUntil:
+    visible: Passed background
+    timeout: 20000

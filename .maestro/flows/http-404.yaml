@@ -1,0 +1,7 @@
+appId: app.capgo.downloader
+---
+- runFlow: ../launch.yaml
+- tapOn: "404"
+- extendedWaitUntil:
+    visible: Passed 404
+    timeout: 20000

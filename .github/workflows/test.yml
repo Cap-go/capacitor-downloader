@@ -127,3 +127,141 @@ jobs:
       - name: Verify
         id: verify_code
         run: bun run verify:web
+
+  maestro_android:
+    name: Maestro E2E (android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MAESTRO_CLI_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '21'
+          cache: gradle
+      - &install-maestro
+        name: Install Maestro
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLo maestro.zip https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.4.0/maestro.zip
+          echo "aea22ce67ab6718997ec990c58652ede0c2be8f10ac4799039ca3dce3390d634  maestro.zip" | shasum -a 256 -c -
+          unzip -q maestro.zip
+          echo "$RUNNER_TEMP/maestro/bin" >> "$GITHUB_PATH"
+      - name: Build debug example
+        run: bash scripts/maestro/prepare.sh android
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test on Android
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          disable-animations: true
+          script: |
+            adb install "$RUNNER_TEMP/downloader.apk"
+            bun run verify:maestro:android
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: maestro-android
+          # Maestro writes its debug log under a hidden .maestro folder.
+          include-hidden-files: true
+          path: build/maestro-android
+          if-no-files-found: warn
+
+  maestro_ios_build:
+    name: Build Maestro simulator app
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            build/maestro-derived
+          key: ${{ runner.os }}-maestro-ios-${{ hashFiles('Package.swift', 'Package.resolved', 'example-app/bun.lock', 'example-app/ios/App/CapApp-SPM/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-maestro-ios-
+      - name: Build once without a running simulator
+        run: bash scripts/maestro/prepare.sh ios
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maestro-ios-app
+          path: ${{ runner.temp }}/maestro-ios.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  maestro_ios:
+    name: Maestro E2E (ios ${{ matrix.shard }}/2)
+    needs: maestro_ios_build
+    runs-on: macos-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      MAESTRO_CLI_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start simulator boot
+        shell: bash
+        run: |
+          set -euo pipefail
+          IOS_UDID=$(xcrun simctl list devices available -j | jq -er 'first(.devices[][] | select(.name | startswith("iPhone")) | .udid)')
+          echo "IOS_UDID=$IOS_UDID" >> "$GITHUB_ENV"
+          # The boot request returns early. The simulator finishes booting while later steps run.
+          if ! out=$(xcrun simctl boot "$IOS_UDID" 2>&1); then
+            echo "$out"
+            grep -Eq 'current state: (Booted|Booting)' <<< "$out" || exit 1
+          fi
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '21'
+      - *install-maestro
+      - name: Warm Maestro
+        shell: bash
+        run: (maestro --version > /dev/null 2>&1 &)
+      - uses: actions/download-artifact@v5
+        with:
+          name: maestro-ios-app
+          path: ${{ runner.temp }}
+      - name: Install and test the simulator app
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xf "$RUNNER_TEMP/maestro-ios.tar" -C "$RUNNER_TEMP"
+          xcrun simctl bootstatus "$IOS_UDID" -b
+          xcrun simctl install "$IOS_UDID" "$RUNNER_TEMP/App.app"
+          flows=(.maestro/flows/*.yaml)
+          half=$(( (${#flows[@]} + 1) / 2 ))
+          offset=$(( (${{ matrix.shard }} - 1) * half ))
+          node scripts/maestro/run.mjs ios "${flows[@]:offset:half}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: maestro-ios-${{ matrix.shard }}
+          # Maestro writes its debug log under a hidden .maestro folder.
+          include-hidden-files: true
+          path: build/maestro-ios
+          if-no-files-found: warn

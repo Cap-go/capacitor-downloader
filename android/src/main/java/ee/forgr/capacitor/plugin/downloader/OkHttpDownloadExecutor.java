@@ -723,6 +723,13 @@ public class OkHttpDownloadExecutor {
         ProgressReporter reporter,
         CompletionListener completionListener
     ) {
+        // A failed deletion leaves the path on the active transfer. Never replace it with a new attempt.
+        if (active.tempFile != null) {
+            active.state = State.ERROR;
+            active.errorMessage = "Could not delete temporary download file";
+            completionListener.onFinished(id, false, false, active.errorMessage);
+            return false;
+        }
         active.bytesWritten = 0L;
         active.bytesTotal = 0L;
         active.progress = 0f;

@@ -2054,6 +2054,53 @@ public class OkHttpDownloadExecutorTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    public void failedTempDeletionStopsHttpAndConnectionRetries() throws Exception {
+        for (boolean connectionFailure : new boolean[] { false, true }) {
+            File dir = Files.createTempDirectory(tempDir.toPath(), "failed-delete-").toFile();
+            try {
+                Context context = Mockito.mock(Context.class);
+                when(context.getApplicationContext()).thenReturn(context);
+                AtomicInteger attempts = new AtomicInteger();
+                OkHttpClient client = new OkHttpClient.Builder()
+                    .addInterceptor((chain) -> {
+                        attempts.incrementAndGet();
+                        File[] files = dir.listFiles((parent, name) -> name.endsWith(".capgo-download"));
+                        assertNotNull(files);
+                        assertEquals(1, files.length);
+                        // A nonempty directory makes delete() fail even when tests run as root.
+                        assertTrue(files[0].delete());
+                        assertTrue(files[0].mkdir());
+                        assertTrue(new File(files[0], "child").createNewFile());
+                        if (connectionFailure) {
+                            throw new EOFException();
+                        }
+                        return chain.proceed(chain.request());
+                    })
+                    .build();
+                if (!connectionFailure) {
+                    server.enqueue(new MockResponse().setResponseCode(503));
+                }
+                OkHttpDownloadExecutor target = new OkHttpDownloadExecutor(context, client, System::nanoTime, (millis) -> {
+                    throw new AssertionError("Unexpected backoff after failed cleanup");
+                });
+                File destination = new File(dir, "file.bin");
+                Files.writeString(destination.toPath(), "original");
+                TransferResult result = runTransfer(target, "cleanup", server.url("/").toString(), destination, 1, new ArrayList<>());
+
+                assertFalse(result.success);
+                assertFalse(result.cancelled);
+                assertEquals("Could not delete temporary download file", result.errorMessage);
+                assertEquals(1, attempts.get());
+                assertTrue(target.getActive("cleanup").tempFile.exists());
+                assertEquals("original", Files.readString(destination.toPath()));
+                assertEquals(4, target.availableTransferSlots());
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
+    }
+
     @Test(timeout = 20_000)
     public void retriesHttp503WithDefaultConstructorBackoff() throws Exception {
         byte[] payload = "real-backoff".getBytes(StandardCharsets.UTF_8);

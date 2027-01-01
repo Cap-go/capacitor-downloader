@@ -48,6 +48,19 @@ public class DownloadConnectionRetryTest {
     }
 
     @Test
+    public void detectsRetryableHttpStatuses() {
+        int[] retryable = { 408, 429, 500, 502, 503, 504, 599 };
+        for (int status : retryable) {
+            assertTrue("expected retryable status " + status, DownloadConnectionRetry.isRetryableHttpStatus(status));
+        }
+
+        int[] nonRetryable = { 200, 206, 301, 302, 400, 401, 403, 404, 407, 409, 410, 422, 428, 430, 499, 600, 0, -1 };
+        for (int status : nonRetryable) {
+            assertFalse("expected non-retryable status " + status, DownloadConnectionRetry.isRetryableHttpStatus(status));
+        }
+    }
+
+    @Test
     public void detectsEofExceptionWithNullEmptyAndNonEmptyMessagesAsRetryable() {
         assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new EOFException()));
         assertTrue(DownloadConnectionRetry.isRetryableConnectionFailure(new EOFException("")));

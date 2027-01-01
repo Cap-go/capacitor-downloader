@@ -192,8 +192,10 @@ export interface DownloadOptions {
    * Number of times to retry the file after a connection failure (OkHttp on Android and iOS URLSession)
    * or a retryable HTTP response (408, 429, and 5xx on Android OkHttp).
    *
-   * Defaults to `0` (no retries). On a retry, the file is downloaded again from the start after a delay of
+   * Defaults to `0` (no plugin retries). On a retry, the file is downloaded again from the start after a delay of
    * 5 seconds times the attempt number (5 s, then 10 s, then 15 s, and so on). Progress for the file resets to 0.
+   * This counts plugin retries after OkHttp returns a response. OkHttp can repeat a 408 without Retry-After or a
+   * 503 with Retry-After: 0 internally, even with zero plugin retries.
    * On Android OkHttp, other HTTP errors (including other 4xx responses), cancellation, and file-system errors are not
    * retried. On iOS URLSession, HTTP errors, cancellation, and file-system errors are not retried.
    * Android DownloadManager and Web ignore this option.
@@ -343,9 +345,9 @@ export interface DownloadBatchOptions {
    * Number of times to retry each file after a connection failure (OkHttp on Android and iOS URLSession)
    * or a retryable HTTP response (408, 429, and 5xx on Android OkHttp).
    *
-   * Defaults to `0` (no retries). Applied to every entry in `files`. See {@link DownloadOptions.retries} for delay and
-   * error rules. While one file retries, the batch continues and other files are unaffected. Android DownloadManager
-   * batches ignore this option.
+   * Defaults to `0` (no plugin retries). Applied to every entry in `files`. See {@link DownloadOptions.retries} for delay and
+   * error rules. On Android OkHttp, each retry delay occupies one of four transfer slots. Queued files wait when
+   * all slots are busy. Android DownloadManager batches ignore this option.
    *
    * @default 0
    * @since 8.9.0

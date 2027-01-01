@@ -97,7 +97,6 @@ Do not add `Accept-Encoding: gzip` (or similar) to `headers`. That disables OkHt
 | --- | --- |
 | Single download, iOS | Supported |
 | Single download, Android OkHttp | `androidHttpEngine: 'okhttp'` or `'auto'` on app-private paths |
-| Batch download, Android OkHttp | Applied per file. Each delay occupies one of four transfer slots, so queued files may wait. |
 | Batch download, iOS | Supported (one header name for every file in `files`) |
 | Batch download, Android OkHttp | Same as single OkHttp (every file resolves to OkHttp) |
 | Batch download, Android DownloadManager | Ignored |

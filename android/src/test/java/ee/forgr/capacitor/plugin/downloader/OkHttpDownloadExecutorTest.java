@@ -1720,37 +1720,42 @@ public class OkHttpDownloadExecutorTest {
 
     @Test(timeout = 10_000)
     public void internalFollowUpsAreSeparateFromPluginRetryBudget() throws Exception {
-        for (int status : new int[] { 408, 503 }) {
-            for (int retries : new int[] { 0, 1 }) {
-                int before = server.getRequestCount();
-                List<Long> backoffs = new ArrayList<>();
-                OkHttpDownloadExecutor target = createFastRetryExecutor(backoffs);
-                for (int i = 0; i < 2; i++) {
-                    MockResponse response = new MockResponse().setResponseCode(status);
-                    if (status == 503) {
-                        response.addHeader("Retry-After", "0");
+        File dir = Files.createTempDirectory(tempDir.toPath(), "follow-ups-").toFile();
+        try {
+            for (int status : new int[] { 408, 503 }) {
+                for (int retries : new int[] { 0, 1 }) {
+                    int before = server.getRequestCount();
+                    List<Long> backoffs = new ArrayList<>();
+                    OkHttpDownloadExecutor target = createFastRetryExecutor(backoffs);
+                    for (int i = 0; i < 2; i++) {
+                        MockResponse response = new MockResponse().setResponseCode(status);
+                        if (status == 503) {
+                            response.addHeader("Retry-After", "0");
+                        }
+                        server.enqueue(response);
                     }
-                    server.enqueue(response);
-                }
-                if (retries == 1) {
-                    server.enqueue(new MockResponse().setBody("ok"));
-                }
-                File destination = new File(tempDir, "follow-up-" + status + "-" + retries);
-                TransferResult result = runTransfer(
-                    target,
-                    "follow-up",
-                    server.url("/").toString(),
-                    destination,
-                    retries,
-                    new ArrayList<>()
-                );
+                    if (retries == 1) {
+                        server.enqueue(new MockResponse().setBody("ok"));
+                    }
+                    File destination = new File(dir, "follow-up-" + status + "-" + retries);
+                    TransferResult result = runTransfer(
+                        target,
+                        "follow-up",
+                        server.url("/").toString(),
+                        destination,
+                        retries,
+                        new ArrayList<>()
+                    );
 
-                assertEquals(2 + retries, server.getRequestCount() - before);
-                assertEquals(retries == 1, result.success);
-                assertEquals(retries == 1 ? null : "HTTP " + status, result.errorMessage);
-                assertEquals(retries == 1 ? Collections.singletonList(5_000L) : Collections.emptyList(), backoffs);
-                assertEquals(retries == 1, destination.exists());
+                    assertEquals(2 + retries, server.getRequestCount() - before);
+                    assertEquals(retries == 1, result.success);
+                    assertEquals(retries == 1 ? null : "HTTP " + status, result.errorMessage);
+                    assertEquals(retries == 1 ? Collections.singletonList(5_000L) : Collections.emptyList(), backoffs);
+                    assertEquals(retries == 1, destination.exists());
+                }
             }
+        } finally {
+            deleteRecursively(dir);
         }
     }
 
@@ -2087,6 +2092,33 @@ public class OkHttpDownloadExecutorTest {
             assertEquals(4, fastExecutor.availableTransferSlots());
         } finally {
             deleteRecursively(testDir);
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void httpRetryExhaustsBudgetBeforeConnectionFailure() throws Exception {
+        List<Long> backoffs = new ArrayList<>();
+        OkHttpDownloadExecutor target = createFastRetryExecutor(backoffs);
+        File dir = Files.createTempDirectory(tempDir.toPath(), "mixed-exhaustion-").toFile();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(new MockResponse().setBody("truncated-response").setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY));
+            server.enqueue(new MockResponse().setBody("unexpected recovery"));
+            File destination = new File(dir, "file.bin");
+            Files.writeString(destination.toPath(), "original");
+
+            TransferResult result = runTransfer(target, "mixed-exhaustion", server.url("/").toString(), destination, 1, new ArrayList<>());
+
+            assertFalse(result.success);
+            assertFalse(result.cancelled);
+            assertNotNull(result.errorMessage);
+            assertEquals(2, server.getRequestCount());
+            assertEquals(Collections.singletonList(5_000L), backoffs);
+            assertEquals("original", Files.readString(destination.toPath()));
+            assertNoTempFiles(dir);
+            assertEquals(4, target.availableTransferSlots());
+        } finally {
+            deleteRecursively(dir);
         }
     }
 

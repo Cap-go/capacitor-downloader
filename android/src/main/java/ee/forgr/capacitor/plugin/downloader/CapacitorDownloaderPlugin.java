@@ -1766,6 +1766,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         boolean onlyWaiting = Boolean.TRUE.equals(onlyWaitingValue);
 
         BatchFileCompletionResult completedToEmit = null;
+        JSObject resultAfterCompletion = null;
         boolean handled = false;
         synchronized (okHttpBatchHandoffLock) {
             OkHttpBatchOwnership ownership = okHttpBatches.get(id);
@@ -1813,7 +1814,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
                         finishOkHttpBatchIfCurrent(batch, true, !completion.usedCustomCompletionNotification);
                         completedToEmit = completion;
                     }
-                    call.resolve(result);
+                    // Resolve after downloadCompleted is emitted, so that an app reusing the batch id once the call
+                    // resolves never receives the previous batch's completion event after starting the new one.
+                    resultAfterCompletion = result;
                 } else {
                     if (cancelledIndexes.length() > 0) {
                         okHttpProgressNotifier.update(id, batch.overallProgress());
@@ -1826,6 +1829,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         if (completedToEmit != null) {
             emitCompletedBatch(id, completedToEmit.completionText);
+        }
+        if (resultAfterCompletion != null) {
+            call.resolve(resultAfterCompletion);
         }
         if (handled) {
             return;

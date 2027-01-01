@@ -69,6 +69,7 @@ public class CapacitorDownloaderPluginCancelFilesTest {
     private OkHttpDownloadExecutor okHttpDownloadExecutor;
     private OkHttpDownloadProgressNotifier okHttpProgressNotifier;
     private List<String> completedEvents;
+    private volatile List<String> completedEventsWhenCancelFilesResolved;
     private List<String> failedEvents;
     private List<Boolean> progressEventHeldHandoffLock;
     private List<File> createdDirs;
@@ -385,6 +386,9 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         // Targeting both 0 (completed) and 1 (active) should drop only 1 and complete the batch.
         List<Integer> dropped = invokeCancelFiles(batchId, new JSONArray(Arrays.asList(0, 1)), false);
         assertEquals(Collections.singletonList(1), dropped);
+        // downloadCompleted must reach the app before the call resolves, so that reusing the batch id afterwards
+        // never receives the previous batch's completion event.
+        assertEquals(Collections.singletonList(batchId), completedEventsWhenCancelFilesResolved);
 
         releaseSlow.countDown();
         assertTrue(completedEvents.contains(batchId));
@@ -831,6 +835,7 @@ public class CapacitorDownloaderPluginCancelFilesTest {
         PluginCall call = mockCancelCall(id, fileIndexes, onlyWaiting);
         AtomicReference<JSObject> resolved = new AtomicReference<>();
         doAnswer((invocation) -> {
+            completedEventsWhenCancelFilesResolved = new ArrayList<>(completedEvents);
             resolved.set(invocation.getArgument(0));
             return null;
         })

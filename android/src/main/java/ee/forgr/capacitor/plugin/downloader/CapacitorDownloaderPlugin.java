@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -47,10 +48,17 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         final long generation;
         final List<BatchFileRequest> fileRequests;
+        /** Transfer reservations of the batch, in the order of {@link #fileRequests}. */
+        final List<OkHttpDownloadExecutor.ActiveDownload> reservations;
 
-        OkHttpBatchOwnership(long generation, List<BatchFileRequest> fileRequests) {
+        OkHttpBatchOwnership(
+            long generation,
+            List<BatchFileRequest> fileRequests,
+            List<OkHttpDownloadExecutor.ActiveDownload> reservations
+        ) {
             this.generation = generation;
             this.fileRequests = fileRequests;
+            this.reservations = reservations;
         }
     }
 
@@ -693,7 +701,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
             reservations.add(reservation);
         }
 
-        okHttpBatches.put(batchId, new OkHttpBatchOwnership(batch.generation, fileRequests));
+        okHttpBatches.put(batchId, new OkHttpBatchOwnership(batch.generation, fileRequests, reservations));
         batch.committed.set(true);
         okHttpProgressNotifier.started(batchId, call.getString("title"), call.getString("description"), notification);
 
@@ -705,7 +713,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         call.resolve(result);
 
         for (int i = 0; i < fileRequests.size(); i++) {
-            if (!ownsBatch(batchId, batch) || isBatchCancelled(batch)) {
+            if (!ownsBatch(batchId, batch) || isBatchCancelled(batch) || batch.isFileCancelled(fileRequests.get(i).index)) {
                 okHttpDownloadExecutor.abandonTransfer(reservations.get(i));
                 continue;
             }
@@ -724,7 +732,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
     ) {
         final String batchId = batch.batchId;
         Runnable transfer = () -> {
-            if (!ownsBatch(batchId, batch) || isBatchCancelled(batch)) {
+            if (!ownsBatch(batchId, batch) || isBatchCancelled(batch) || batch.isFileCancelled(fileRequest.index)) {
                 okHttpDownloadExecutor.abandonTransfer(reservation);
                 return;
             }
@@ -739,16 +747,21 @@ public class CapacitorDownloaderPlugin extends Plugin {
                     lengthHeader,
                     (childId, progress) ->
                         handler.post(() -> {
-                            if (!ownsBatch(batchId, batch)) {
-                                return;
+                            // cancelFiles runs on another thread: check and emit under its lock, so that no progress
+                            // event for a cancelled file follows the resolved call.
+                            synchronized (okHttpBatchHandoffLock) {
+                                if (!ownsBatch(batchId, batch) || batch.isFileCancelled(fileRequest.index)) {
+                                    return;
+                                }
+                                long[] bytes = okHttpDownloadExecutor.progressBytes(childId);
+                                notifyBatchProgress(batchId, fileRequest.index, progress, bytes[0], bytes[1]);
+                                okHttpProgressNotifier.update(batchId, batch.overallProgress());
                             }
-                            long[] bytes = okHttpDownloadExecutor.progressBytes(childId);
-                            notifyBatchProgress(batchId, fileRequest.index, progress, bytes[0], bytes[1]);
-                            okHttpProgressNotifier.update(batchId, batch.overallProgress());
                         }),
                     (childId, success, cancelled, errorMessage) ->
                         handler.post(() -> {
-                            if (cancelled) {
+                            if (cancelled || batch.isFileCancelled(fileRequest.index)) {
+                                okHttpDownloadExecutor.clearCompleted(reservation);
                                 return;
                             }
                             if (!ownsBatch(batchId, batch)) {
@@ -767,7 +780,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
             } catch (RuntimeException e) {
                 okHttpDownloadExecutor.abandonTransfer(reservation);
                 handler.post(() -> {
-                    if (ownsBatch(batchId, batch)) {
+                    if (ownsBatch(batchId, batch) && !batch.isFileCancelled(fileRequest.index)) {
                         failOkHttpBatch(batch, e.getMessage(), fileRequest.index);
                     }
                 });
@@ -776,7 +789,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         if (!runOkHttpTransferWork(transfer)) {
             okHttpDownloadExecutor.abandonTransfer(reservation);
-            failOkHttpBatch(batch, "Download manager is shutting down", fileRequest.index);
+            if (ownsBatch(batchId, batch) && !batch.isFileCancelled(fileRequest.index)) {
+                failOkHttpBatch(batch, "Download manager is shutting down", fileRequest.index);
+            }
         }
     }
 
@@ -791,6 +806,9 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
     private void failOkHttpBatch(DownloadBatchState batch, String error, int fileIndex) {
         synchronized (okHttpBatchHandoffLock) {
+            if (batch.isFileCancelled(fileIndex)) {
+                return;
+            }
             OkHttpBatchOwnership ownership = takeOkHttpBatchOwnership(batch);
             if (ownership == null) {
                 return;
@@ -827,13 +845,15 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
         final boolean allDone;
         final boolean usedCustomCompletionNotification;
+        final String completionText;
 
-        BatchFileCompletionResult(boolean allDone, boolean usedCustomCompletionNotification) {
+        BatchFileCompletionResult(boolean allDone, boolean usedCustomCompletionNotification, String completionText) {
             this.allDone = allDone;
             this.usedCustomCompletionNotification = usedCustomCompletionNotification;
+            this.completionText = completionText;
         }
 
-        static final BatchFileCompletionResult IN_PROGRESS = new BatchFileCompletionResult(false, false);
+        static final BatchFileCompletionResult IN_PROGRESS = new BatchFileCompletionResult(false, false, null);
     }
 
     private void releaseOkHttpBatchChildReservations(
@@ -855,7 +875,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
     private void cancelOkHttpBatchFiles(DownloadBatchState batch, List<BatchFileRequest> fileRequests) {
         for (BatchFileRequest fileRequest : fileRequests) {
             String childId = DownloadBatchState.fileTaskId(batch.batchId, batch.generation, fileRequest.index);
-            if (!batch.isFileCompleted(fileRequest.index)) {
+            if (!batch.isFileCompleted(fileRequest.index) && !batch.isFileCancelled(fileRequest.index)) {
                 okHttpDownloadExecutor.cancelUnlessCommitted(childId, fileRequest.destinationFile);
             }
         }
@@ -1059,7 +1079,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
 
     private void notifyBatchProgress(String batchId, int fileIndex, float fileProgress, long bytesWritten, long bytesTotal) {
         DownloadBatchState batch = batches.get(batchId);
-        if (batch == null || batch.failed.get() || batch.cancelled.get()) {
+        if (batch == null || batch.failed.get() || batch.cancelled.get() || batch.isFileCancelled(fileIndex)) {
             return;
         }
 
@@ -1076,6 +1096,36 @@ public class CapacitorDownloaderPlugin extends Plugin {
         notifyListeners("downloadProgress", progressData);
     }
 
+    private BatchFileCompletionResult finalizeCompletedBatch(DownloadBatchState expectedBatch, boolean emitImmediately) {
+        final String batchId = expectedBatch.batchId;
+        final long storedGeneration = expectedBatch.generation;
+        stopBatchProgressPolling(batchId, storedGeneration);
+        if (!batches.remove(batchId, expectedBatch)) {
+            return BatchFileCompletionResult.IN_PROGRESS;
+        }
+        for (String childId : new ArrayList<>(expectedBatch.ownedChildIds)) {
+            unregisterBatchChild(batchId, childId);
+        }
+        expectedBatch.ownedChildIds.clear();
+
+        String completionText = completedNotificationStore.takeText(batchId, storedGeneration);
+        boolean usedCustomCompletionNotification = completionText != null;
+        discardFailedNotificationText(batchId, storedGeneration);
+        if (emitImmediately) {
+            emitCompletedBatch(batchId, completionText);
+        }
+        return new BatchFileCompletionResult(true, usedCustomCompletionNotification, completionText);
+    }
+
+    private void emitCompletedBatch(String batchId, String completionText) {
+        JSObject completedData = new JSObject();
+        completedData.put("id", batchId);
+        notifyListeners("downloadCompleted", completedData);
+        if (completionText != null) {
+            DownloadCompletedNotificationPresenter.showIfAllowed(getContext(), batchId, completionText);
+        }
+    }
+
     private BatchFileCompletionResult completeBatchFile(
         DownloadBatchState expectedBatch,
         int fileIndex,
@@ -1083,7 +1133,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         long bytesTotal
     ) {
         DownloadBatchState batch = batches.get(expectedBatch.batchId);
-        if (batch != expectedBatch || batch.failed.get() || batch.cancelled.get()) {
+        if (batch != expectedBatch || batch.failed.get() || batch.cancelled.get() || batch.isFileCancelled(fileIndex)) {
             return BatchFileCompletionResult.IN_PROGRESS;
         }
 
@@ -1092,26 +1142,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
         notifyBatchProgress(batchId, fileIndex, 1f, bytesDownloaded, bytesTotal);
 
         if (allDone) {
-            final long storedGeneration = batch.generation;
-            stopBatchProgressPolling(batchId, storedGeneration);
-            if (!batches.remove(batchId, expectedBatch)) {
-                return BatchFileCompletionResult.IN_PROGRESS;
-            }
-            for (String childId : new ArrayList<>(batch.ownedChildIds)) {
-                unregisterBatchChild(batchId, childId);
-            }
-            batch.ownedChildIds.clear();
-
-            JSObject completedData = new JSObject();
-            completedData.put("id", batchId);
-            notifyListeners("downloadCompleted", completedData);
-            String completionText = completedNotificationStore.takeText(batchId, storedGeneration);
-            boolean usedCustomCompletionNotification = completionText != null;
-            if (usedCustomCompletionNotification) {
-                DownloadCompletedNotificationPresenter.showIfAllowed(getContext(), batchId, completionText);
-            }
-            discardFailedNotificationText(batchId, storedGeneration);
-            return new BatchFileCompletionResult(true, usedCustomCompletionNotification);
+            return finalizeCompletedBatch(expectedBatch, true);
         }
         return BatchFileCompletionResult.IN_PROGRESS;
     }
@@ -1711,6 +1742,165 @@ public class CapacitorDownloaderPlugin extends Plugin {
         );
     }
 
+    @PluginMethod
+    public void cancelFiles(PluginCall call) {
+        String id = call.getString("id");
+        if (id == null) {
+            call.reject("Download not found");
+            return;
+        }
+
+        JSObject data = call.getData();
+        boolean hasFileIndexes = data != null && data.has("fileIndexes");
+        JSArray fileIndexesArray = call.getArray("fileIndexes");
+        if (hasFileIndexes && fileIndexesArray == null) {
+            call.reject("Invalid fileIndexes parameter");
+            return;
+        }
+        boolean hasOnlyWaiting = data != null && data.has("onlyWaiting");
+        Boolean onlyWaitingValue = call.getBoolean("onlyWaiting");
+        if (hasOnlyWaiting && onlyWaitingValue == null) {
+            call.reject("Invalid onlyWaiting parameter");
+            return;
+        }
+        boolean onlyWaiting = Boolean.TRUE.equals(onlyWaitingValue);
+
+        BatchFileCompletionResult completedToEmit = null;
+        JSObject resultAfterCompletion = null;
+        boolean handled = false;
+        synchronized (okHttpBatchHandoffLock) {
+            OkHttpBatchOwnership ownership = okHttpBatches.get(id);
+            if (ownership != null) {
+                handled = true;
+                DownloadBatchState batch = batches.get(id);
+                if (batch == null || batch.generation != ownership.generation || batch.failed.get() || batch.cancelled.get()) {
+                    call.reject("Download not found");
+                    return;
+                }
+
+                Set<Integer> targetIndexes = resolveTargetFileIndexes(fileIndexesArray, ownership.fileRequests.size());
+                Set<Integer> droppedIndexes = new TreeSet<>();
+                // Drop queued targets first: cancelling a running file frees its worker, which would otherwise start a
+                // queued target that could finish or fail before this loop reaches it.
+                dropOkHttpBatchFiles(batch, ownership, targetIndexes, true, droppedIndexes);
+                if (!onlyWaiting) {
+                    dropOkHttpBatchFiles(batch, ownership, targetIndexes, false, droppedIndexes);
+                }
+                JSArray cancelledIndexes = new JSArray();
+                for (int fileIndex : droppedIndexes) {
+                    cancelledIndexes.put(fileIndex);
+                }
+
+                JSObject result = new JSObject();
+                result.put("cancelledIndexes", cancelledIndexes);
+
+                if (batch.isAllFilesCancelled()) {
+                    okHttpBatches.remove(id, ownership);
+                    batch.cancelled.set(true);
+                    okHttpProgressNotifier.finished(id, false);
+                    for (String childId : new ArrayList<>(batch.ownedChildIds)) {
+                        unregisterBatchChild(id, childId);
+                    }
+                    batch.ownedChildIds.clear();
+                    batches.remove(id, batch);
+                    removeDownloadNotificationTexts(id, batch.generation);
+                    call.resolve(result);
+                    return;
+                }
+
+                if (batch.isAllRemainingFilesCompleted()) {
+                    BatchFileCompletionResult completion = finalizeCompletedBatch(batch, false);
+                    if (completion.allDone) {
+                        finishOkHttpBatchIfCurrent(batch, true, !completion.usedCustomCompletionNotification);
+                        completedToEmit = completion;
+                    }
+                    // Resolve after downloadCompleted is emitted, so that an app reusing the batch id once the call
+                    // resolves never receives the previous batch's completion event after starting the new one.
+                    resultAfterCompletion = result;
+                } else {
+                    if (cancelledIndexes.length() > 0) {
+                        okHttpProgressNotifier.update(id, batch.overallProgress());
+                    }
+                    call.resolve(result);
+                    return;
+                }
+            }
+        }
+
+        if (completedToEmit != null) {
+            emitCompletedBatch(id, completedToEmit.completionText);
+        }
+        if (resultAfterCompletion != null) {
+            call.resolve(resultAfterCompletion);
+        }
+        if (handled) {
+            return;
+        }
+
+        if (batches.containsKey(id)) {
+            call.reject("Cancelling individual files is only supported for OkHttp batches on Android");
+            return;
+        }
+        if (downloads.containsKey(id)) {
+            call.reject("Cancelling individual files is only supported for batch downloads");
+            return;
+        }
+        call.reject("Download not found");
+    }
+
+    /** Cancels the targeted files that did not finish yet and records them. Call it with okHttpBatchHandoffLock held. */
+    private void dropOkHttpBatchFiles(
+        DownloadBatchState batch,
+        OkHttpBatchOwnership ownership,
+        Set<Integer> targetIndexes,
+        boolean waitingOnly,
+        Set<Integer> droppedIndexes
+    ) {
+        for (int fileIndex : targetIndexes) {
+            if (batch.isFileCompleted(fileIndex) || batch.isFileCancelled(fileIndex)) {
+                continue;
+            }
+            String childId = DownloadBatchState.fileTaskId(batch.batchId, batch.generation, fileIndex);
+            // A child stopped by its own id frees that id, so an unrelated download may be using it by now.
+            if (okHttpDownloadExecutor.getActive(childId) != ownership.reservations.get(fileIndex)) {
+                continue;
+            }
+            boolean dropped = waitingOnly
+                ? okHttpDownloadExecutor.cancelIfWaiting(childId)
+                : okHttpDownloadExecutor.cancelUnlessCommitted(childId, ownership.fileRequests.get(fileIndex).destinationFile);
+            if (dropped && batch.markFileCancelled(fileIndex)) {
+                droppedIndexes.add(fileIndex);
+                batch.ownedChildIds.remove(childId);
+                unregisterBatchChild(batch.batchId, childId);
+            }
+        }
+    }
+
+    private static Set<Integer> resolveTargetFileIndexes(JSArray fileIndexesArray, int fileCount) {
+        Set<Integer> targets = new TreeSet<>();
+        if (fileIndexesArray == null) {
+            for (int index = 0; index < fileCount; index++) {
+                targets.add(index);
+            }
+            return targets;
+        }
+        for (int i = 0; i < fileIndexesArray.length(); i++) {
+            Object raw = fileIndexesArray.opt(i);
+            if (!(raw instanceof Number)) {
+                continue;
+            }
+            double value = ((Number) raw).doubleValue();
+            if (!Double.isFinite(value) || value != Math.rint(value)) {
+                continue;
+            }
+            if (value < 0 || value >= fileCount) {
+                continue;
+            }
+            targets.add((int) value);
+        }
+        return targets;
+    }
+
     private void stopBatch(PluginCall call, String batchId) {
         DownloadBatchState batch = batches.get(batchId);
         if (batch == null) {
@@ -1838,7 +2028,7 @@ public class CapacitorDownloaderPlugin extends Plugin {
             return false;
         }
         DownloadBatchState batch = batches.get(parts.batchId);
-        if (batch == null || batch.generation != parts.generation) {
+        if (batch == null || batch.generation != parts.generation || batch.isFileCancelled(parts.fileIndex)) {
             return false;
         }
         JSObject result = new JSObject();

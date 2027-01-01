@@ -56,12 +56,14 @@ final class DownloadBatchState {
     final int fileCount;
     final float[] fileProgress;
     final boolean[] fileCompleted;
+    final boolean[] fileCancelled;
     final Set<String> ownedChildIds = ConcurrentHashMap.newKeySet();
     final AtomicBoolean failed = new AtomicBoolean(false);
     final AtomicBoolean cancelled = new AtomicBoolean(false);
     final AtomicBoolean committed = new AtomicBoolean(false);
     final AtomicBoolean rolledBack = new AtomicBoolean(false);
     int completedCount;
+    int cancelledCount;
 
     DownloadBatchState(String batchId, int fileCount, long generation, String notification) {
         this.batchId = batchId;
@@ -70,36 +72,69 @@ final class DownloadBatchState {
         this.fileCount = fileCount;
         this.fileProgress = new float[fileCount];
         this.fileCompleted = new boolean[fileCount];
+        this.fileCancelled = new boolean[fileCount];
         Arrays.fill(this.fileProgress, 0f);
         this.completedCount = 0;
+        this.cancelledCount = 0;
     }
 
     void trackChildId(String childId) {
         ownedChildIds.add(childId);
     }
 
-    float overallProgress() {
-        return DownloadBatchProgress.overallProgress(fileProgress, fileCount);
+    synchronized float overallProgress() {
+        return DownloadBatchProgress.overallProgress(fileProgress, fileCancelled, fileCount);
     }
 
     synchronized boolean markFileCompleted(int fileIndex) {
         if (fileIndex < 0 || fileIndex >= fileCount) {
             return false;
         }
+        if (fileCancelled[fileIndex]) {
+            return completedCount > 0 && completedCount + cancelledCount >= fileCount;
+        }
         if (fileCompleted[fileIndex]) {
-            return completedCount >= fileCount;
+            return completedCount + cancelledCount >= fileCount;
         }
         fileCompleted[fileIndex] = true;
         fileProgress[fileIndex] = 1f;
         completedCount++;
-        return completedCount >= fileCount;
+        return completedCount + cancelledCount >= fileCount;
+    }
+
+    synchronized boolean markFileCancelled(int fileIndex) {
+        if (fileIndex < 0 || fileIndex >= fileCount) {
+            return false;
+        }
+        if (fileCompleted[fileIndex] || fileCancelled[fileIndex]) {
+            return false;
+        }
+        fileCancelled[fileIndex] = true;
+        fileProgress[fileIndex] = 0f;
+        cancelledCount++;
+        return true;
+    }
+
+    synchronized boolean isFileCancelled(int fileIndex) {
+        if (fileIndex < 0 || fileIndex >= fileCount) {
+            return false;
+        }
+        return fileCancelled[fileIndex];
+    }
+
+    synchronized boolean isAllFilesCancelled() {
+        return fileCount > 0 && cancelledCount >= fileCount;
+    }
+
+    synchronized boolean isAllRemainingFilesCompleted() {
+        return completedCount > 0 && completedCount + cancelledCount >= fileCount;
     }
 
     synchronized void updateFileProgress(int fileIndex, float progress) {
         if (fileIndex < 0 || fileIndex >= fileCount) {
             return;
         }
-        if (fileCompleted[fileIndex]) {
+        if (fileCompleted[fileIndex] || fileCancelled[fileIndex]) {
             return;
         }
         fileProgress[fileIndex] = Math.max(0f, Math.min(1f, progress));

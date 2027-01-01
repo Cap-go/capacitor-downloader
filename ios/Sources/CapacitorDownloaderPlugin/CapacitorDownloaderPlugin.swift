@@ -16,6 +16,7 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "pause", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "resume", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "cancelFiles", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "checkStatus", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getFileInfo", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getPluginVersion", returnType: CAPPluginReturnPromise)
@@ -1455,6 +1456,9 @@ public class CapacitorDownloaderPlugin: CAPPlugin, CAPBridgedPlugin {
         return false
     }
 
+    @objc func cancelFiles(_ call: CAPPluginCall) {
+        call.unimplemented("Cancelling individual files in a batch is only supported on Android OkHttp batches.")
+    }
 
     @objc func checkStatus(_ call: CAPPluginCall) {
         guard let id = normalizedTaskId(from: call) else {

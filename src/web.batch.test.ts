@@ -11,4 +11,11 @@ describe('CapacitorDownloaderWeb batch validation', () => {
     }));
     await expect(plugin.download({ id: 'batch', files })).rejects.toThrow('Method not implemented.');
   });
+
+  test('cancelFiles throws unimplemented on web', async () => {
+    const plugin = new CapacitorDownloaderWeb();
+    await expect(plugin.cancelFiles({ id: 'batch', fileIndexes: [0], onlyWaiting: true })).rejects.toThrow(
+      'Method not implemented.',
+    );
+  });
 });
